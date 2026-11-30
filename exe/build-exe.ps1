@@ -1,14 +1,17 @@
 <#
 .SYNOPSIS
-    Builds the two downloads, each one file that unpacks and starts BotBar:
-      dist\BotBar.exe           installs into %LOCALAPPDATA%\Programs\BotBar
+    Builds BotBar's downloads into dist:
+      dist\BotBar-Setup.exe     installs BotBar for this account, with a Start Menu entry
+                              and an uninstaller (made with Inno Setup 6 from installer.iss)
       dist\BotBar-Portable.exe  keeps everything in a BotBar-data folder next to itself
-    Uses the C# compiler built into Windows (.NET Framework 4), so nothing
-    needs installing. Rebuild whenever BotBar.ps1, BotBar.vbs or CodexHook.ps1 changes.
+    and dist\BotBar.exe, the launcher the setup installs. The exes use the C# compiler
+    built into Windows (.NET Framework 4); the setup needs Inno Setup 6
+    (winget install JRSoftware.InnoSetup). Rebuild whenever BotBar.ps1, BotBar.vbs or
+    CodexHook.ps1 changes.
 
     To release: bump $version in BotBar.ps1, run this, then publish a GitHub
-    release tagged v<version> with both exes attached under those same names.
-    That is what BotBar's update checker looks for.
+    release tagged v<version> with BotBar-Setup.exe and BotBar-Portable.exe attached
+    under those same names. That is what BotBar's update checker looks for.
 
 .EXAMPLE
     .\exe\build-exe.ps1
@@ -49,3 +52,12 @@ foreach ($build in @{ Name = 'BotBar.exe'; Define = $null }, @{ Name = 'BotBar-P
     Write-Host "Built $out (version $version)"
 }
 Remove-Item $info
+
+# The setup, from installer.iss, carrying the launcher just built
+$iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+          "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+          "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $iscc) { throw "Inno Setup 6 is needed for BotBar-Setup.exe: winget install JRSoftware.InnoSetup" }
+& $iscc /Q "/DAppVersion=$version" "$root\installer.iss"
+if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+Write-Host "Built $dist\BotBar-Setup.exe (version $version)"

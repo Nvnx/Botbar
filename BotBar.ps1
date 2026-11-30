@@ -405,10 +405,22 @@ function Uninstall-CodexHooks {
     Remove-Item $codexSessionDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# BotBar's uninstaller runs "BotBar.ps1 -Uninstall": take BotBar's hooks back out of Codex and stop.
+if ($args -contains '-Uninstall') {
+    try {
+        $cfg = Read-CodexHooks
+        $ours = @($cfg.hooks.PSObject.Properties | ForEach-Object { $_.Value } | ForEach-Object { $_.hooks } | Where-Object { Test-OurHandler $_ })
+        if ($ours) { Uninstall-CodexHooks }
+    } catch {}
+    Remove-Item (Split-Path $codexHookScript) -Recurse -Force -ErrorAction SilentlyContinue
+    $mutex.ReleaseMutex()
+    exit
+}
+
 # Keep the installed copy of the hook script current when a newer BotBar runs.
 if (Test-CodexHooks) { try { Copy-CodexHookScript } catch {} }
 
-# --- Updates: compares against the latest GitHub release and can install its BotBar.exe ---
+# --- Updates: compares against the latest GitHub release and can install it ---
 # BOTBAR_RELEASE_API points the checker somewhere else, for testing with a fake release.
 $releaseApi  = if ($env:BOTBAR_RELEASE_API) { $env:BOTBAR_RELEASE_API } else { 'https://api.github.com/repos/Nvnx/Botbar/releases/latest' }
 $releasePage = 'https://github.com/Nvnx/Botbar/releases/latest'
@@ -417,15 +429,23 @@ $installDir  = Join-Path $env:LOCALAPPDATA 'Programs\BotBar'
 $portableExe = $env:BOTBAR_PORTABLE_EXE
 $env:BOTBAR_PORTABLE_EXE = $null
 $portable    = [bool]($portableExe -and (Test-Path $portableExe) -and $PSScriptRoot -eq (Join-Path (Split-Path $portableExe) 'BotBar-data'))
-# The exe an update replaces: the installed BotBar.exe, or the portable exe itself.
-# A git clone or unzipped folder has none, so you update it yourself.
-$selfExe     = if ($portable) { $portableExe } elseif ($PSScriptRoot -eq $installDir) { Join-Path $installDir 'BotBar.exe' } else { $null }
-$exeInstall  = [bool]$selfExe
-$assetName   = if ($portable) { 'BotBar-Portable.exe' } else { 'BotBar.exe' }
+# What updates this copy: the portable exe replaces itself, and a copy BotBar-Setup.exe installed
+# (it leaves its uninstaller there) runs the new setup. A git clone or unzipped folder has
+# neither, so you update it yourself.
+$setupInstall = (-not $portable) -and $PSScriptRoot -eq $installDir -and (Test-Path (Join-Path $installDir 'unins000.exe'))
+$selfExe     = if ($portable) { $portableExe } else { $null }
+$exeInstall  = $portable -or $setupInstall
+$assetName   = if ($portable) { 'BotBar-Portable.exe' } else { 'BotBar-Setup.exe' }
+$updateTemp  = Join-Path ([IO.Path]::GetTempPath()) 'BotBar-update'   # where a downloaded setup waits
 $script:update     = $null    # @{ Version; Url; Digest; Page } once a newer release is known
 $script:job        = $null    # the check or download running in the background
 $script:installing = $false
-$script:restartWith = $null   # the new BotBar.exe to start once this copy has exited
+$script:download   = $null    # the file being downloaded
+$script:restartWith = $null   # the new exe (or the setup) to start once this copy has exited
+$script:restartArgs = @()
+
+# A setup from an earlier update has finished by the time the new version runs.
+if ($setupInstall) { Remove-Item $updateTemp -Recurse -Force -ErrorAction SilentlyContinue }
 
 function Test-Newer($tag) { try { [version]("$tag" -replace '^v') -gt [version]$version } catch { $false } }
 
@@ -461,12 +481,18 @@ function Install-Update {
     if (-not $exeInstall -or $u.Digest -notmatch '^sha256:[0-9a-fA-F]{64}$') { Start-Process $u.Page; return }
     $script:installing = $true
     $script:lastSignature = $null
+    if ($portable) { $script:download = "$selfExe.download" }
+    else {
+        Remove-Item $updateTemp -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force $updateTemp | Out-Null
+        $script:download = Join-Path $updateTemp 'BotBar-Setup.exe'
+    }
     Start-Background 'download' $false {
         param($url, $out, $agent)
         $ErrorActionPreference = 'Stop'
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         Invoke-WebRequest $url -OutFile $out -UseBasicParsing -TimeoutSec 120 -Headers @{ 'User-Agent' = $agent }
-    } @($u.Url, "$selfExe.download", "BotBar/$version")
+    } @($u.Url, $script:download, "BotBar/$version")
 }
 
 function Receive-Background {
@@ -512,7 +538,7 @@ function Complete-Check($r, $failure, $asked) {
 }
 
 function Complete-Download($failure) {
-    $file = "$selfExe.download"
+    $file = $script:download
     $problem = $failure
     if (-not $problem) {
         # Must be a Windows program, and match the checksum GitHub publishes for the file.
@@ -532,6 +558,13 @@ function Complete-Download($failure) {
         $script:update.Failed = $true     # don't keep retrying an automatic install of a bad release
         Write-ErrorLog "Update to $($script:update.Version) failed: $problem"
         Show-Message "BotBar couldn't install the update: $problem.`n`nYou can download it from $releasePage" 'Warning'
+        return
+    }
+    if ($setupInstall) {
+        # The setup installs over this copy once it has quit, then starts the new version.
+        $script:restartWith = $file
+        $script:restartArgs = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+        $window.Close()
         return
     }
     try { Move-Item -Force $file $selfExe }
@@ -1394,4 +1427,7 @@ Update-Look
 $timer.Stop()
 $hover.Stop()
 $mutex.ReleaseMutex()
-if ($script:restartWith) { Start-Process $script:restartWith }
+if ($script:restartWith) {
+    if ($script:restartArgs) { Start-Process $script:restartWith -ArgumentList $script:restartArgs }
+    else { Start-Process $script:restartWith }
+}

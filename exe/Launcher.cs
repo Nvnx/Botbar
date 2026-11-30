@@ -1,5 +1,5 @@
-// BotBar.exe: a small launcher so BotBar can be downloaded and started as one
-// file. It carries BotBar.ps1, BotBar.vbs and CodexHook.ps1 inside it, writes them to
+// BotBar.exe: a small launcher, installed by BotBar-Setup.exe as the program the
+// Start Menu entry opens. It carries BotBar.ps1, BotBar.vbs and CodexHook.ps1 inside it, writes them to
 // %LOCALAPPDATA%\Programs\BotBar (refreshing them on every launch, so a newer
 // exe updates the script; your BotBar.settings.json there is left alone) and
 // starts the script with no console window, exactly like BotBar.vbs does.

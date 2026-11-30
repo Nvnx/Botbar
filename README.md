@@ -12,7 +12,7 @@ It works with both the **Claude desktop app** and the **Claude Code CLI**, and c
 
 You need Windows 10 or 11 and Claude Code. There's nothing to install and nothing to configure.
 
-The easiest way is to download **`BotBar.exe`** from the [latest release](https://github.com/Nvnx/Botbar/releases/latest) and run it. It can keep itself up to date.
+The easiest way is to download **`BotBar-Setup.exe`** from the [latest release](https://github.com/Nvnx/Botbar/releases/latest) and run it. It installs BotBar for your account (no admin rights needed) with a Start Menu entry and an option to start it when you sign in. It can keep itself up to date, and you can remove it from **Settings > Apps**.
 
 **Portable version:** download **`BotBar-Portable.exe`** instead if you don't want anything installed. Put it in any folder you can write to, such as a USB stick, and run it. Its scripts and settings go in a `BotBar-data` folder next to it, and it updates itself in place. Two things still touch the PC, and only if you tick them: **Start with Windows** adds a shortcut to your Startup folder, and **Track Codex sessions** adds a hook under `%USERPROFILE%\.codex`. Untick both before you remove it, and if you move the folder, tick them again.
 
@@ -94,7 +94,9 @@ BotBar checks [GitHub releases](https://github.com/Nvnx/Botbar/releases) once a 
 
 **Check for updates now** checks straight away and tells you the result either way. Before installing, BotBar checks that the download matches the checksum GitHub publishes for it.
 
-Automatic updates only work for `BotBar.exe` and `BotBar-Portable.exe`. If you run BotBar from a clone or an unzipped folder, it tells you when there's an update and opens the download page, and you update the folder yourself (for example with `git pull`).
+The installed version downloads the new `BotBar-Setup.exe`, checks it, quits and runs it silently. The setup installs over it, starts the new version and leaves **Start with Windows** as you set it. The portable version replaces its own exe.
+
+Automatic updates only work for copies installed with `BotBar-Setup.exe` and for `BotBar-Portable.exe`. If you run BotBar from a clone or an unzipped folder, it tells you when there's an update and opens the download page, and you update the folder yourself (for example with `git pull`).
 
 ## Bug reports
 
@@ -124,4 +126,4 @@ Clicking a Codex session brings its window to the front, either the Codex app or
 - **Session names** come from Claude Code. Unnamed CLI sessions get a short generated name like `botbar-a4`. Sessions with no name show their project folder.
 - **One copy at a time.** Double-clicking `BotBar.vbs` while it's running does nothing.
 - **To quit**, right-click → **Exit BotBar**.
-- **To uninstall**, untick **Start with Windows** (and **Track Codex sessions** if you use it), quit, then delete the folder.
+- **To uninstall** the installed version, remove BotBar in **Settings > Apps**. That also removes its sign-in shortcut, its settings and, if you used **Track Codex sessions**, its Codex hooks. For the portable version or a copy run from source, untick **Start with Windows** (and **Track Codex sessions** if you use it), quit, then delete the folder.
