@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>BotBar</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4C5196"/>
+      <stop offset="0.5" stop-color="#735C96"/>
+      <stop offset="1" stop-color="#B086A0"/>
+    </linearGradient>
+    <clipPath id="tile">
+      <rect width="512" height="512" rx="116"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect width="512" height="512" fill="url(#bg)"/>
+    <!-- top edge of the screen -->
+    <rect width="512" height="72" fill="#151517"/>
+    <!-- the notch -->
+    <path d="M80 0H432V168A84 84 0 0 1 348 252H164A84 84 0 0 1 80 168Z" fill="#050507"/>
+    <!-- session dots: waiting, working, finished -->
+    <circle cx="164" cy="162" r="34" fill="#FBB02B"/>
+    <circle cx="256" cy="162" r="34" fill="#4EA3F8"/>
+    <circle cx="348" cy="162" r="34" fill="#3DDB85"/>
+  </g>
+</svg>

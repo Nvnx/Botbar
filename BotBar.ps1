@@ -1,5 +1,6 @@
-# BotBar - a notch at the top of the screen showing the status of every Claude Code session.
-# Reads the per-session status files Claude Code keeps in ~/.claude/sessions (no hooks needed).
+# BotBar - a notch at the top of the screen showing the status of every Claude Code (and Codex) session.
+# Reads the per-session status files Claude Code keeps in ~/.claude/sessions (no hooks needed), plus
+# the ones CodexHook.ps1 writes for Codex once "Track Codex sessions" is ticked.
 # Hover to expand, click a session to open it (desktop app) or focus its terminal (CLI), drag to move, right-click for settings.
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
@@ -20,6 +21,8 @@ namespace BotBar {
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
         [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hWnd, int attr, ref int value, int size);
+        [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
     }
 
     public static class Synth {
@@ -58,12 +61,20 @@ namespace BotBar {
 }
 '@
 
+# The release version. build-exe.ps1 stamps it on the exe; tag GitHub releases to match (v1.1.0).
+$version = '1.1.0'
+
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'BotBar.SingleInstance', [ref]$createdNew)
 if (-not $createdNew) { exit }
 
-# BOTBAR_SESSIONS points the bar at a different folder, for testing with fake session files.
+# BOTBAR_SESSIONS and BOTBAR_CODEX_SESSIONS point the bar at other folders, for testing with fake session files.
 $sessionDir = if ($env:BOTBAR_SESSIONS) { $env:BOTBAR_SESSIONS } else { Join-Path $env:USERPROFILE '.claude\sessions' }
+# Codex keeps no status files of its own; CodexHook.ps1 writes them here once its hooks are installed.
+$codexHome       = Join-Path $env:USERPROFILE '.codex'
+$codexSessionDir = if ($env:BOTBAR_CODEX_SESSIONS) { $env:BOTBAR_CODEX_SESSIONS } else { Join-Path $codexHome 'botbar-sessions' }
+$codexHooksFile  = Join-Path $codexHome 'hooks.json'
+$codexHookScript = Join-Path $codexHome 'botbar\codex-hook.ps1'
 $order  = 'waiting', 'busy', 'done'
 $colors = @{ waiting = '#FFB020'; busy = '#4DA3FF'; done = '#3DDC84'; seen = '#5E9C7A' }
 $alertSeconds = 6
@@ -72,8 +83,8 @@ $windowWidth = 520
 
 # Finished: three rising notes. Needs you: a two-note doorbell.
 $players = @{
-    done    = New-Object System.Media.SoundPlayer ([BotBar.Synth]::Chime([double[]](880, 1108.73, 1318.51), [double[]](0, 0.09, 0.18), 0.30, 1.2, 0.20))
-    waiting = New-Object System.Media.SoundPlayer ([BotBar.Synth]::Chime([double[]](1318.51, 1046.50), [double[]](0, 0.24), 0.42, 1.4, 0.22))
+    done    = New-Object System.Media.SoundPlayer ([BotBar.Synth]::Chime([double[]](880, 1108.73, 1318.51), [double[]](0, 0.09, 0.18), 0.30, 1.2, 0.05))
+    waiting = New-Object System.Media.SoundPlayer ([BotBar.Synth]::Chime([double[]](1318.51, 1046.50), [double[]](0, 0.24), 0.42, 1.4, 0.055))
 }
 foreach ($p in $players.Values) { try { $p.Load() } catch {} }
 
@@ -84,6 +95,8 @@ $settings = @{
     Monitor = ''; Position = 'Center'; Offset = 0.5; Locked = $false
     ShowDone = $true; Sound = $true; FadeIdle = $true; HideFullscreen = $true; TwoLine = $true
     HideAfterMinutes = 5    # slide away after this long with no session activity; 0 = never
+    UpdateMode = 'Notify'   # Auto = install new releases by itself, Notify = just say so, Off = never check
+    LastUpdateCheck = ''
 }
 if (Test-Path $settingsPath) {
     try {
@@ -92,6 +105,19 @@ if (Test-Path $settingsPath) {
     } catch {}
 }
 function Save-Settings { $settings | ConvertTo-Json | Set-Content $settingsPath -Encoding utf8 }
+
+# Errors BotBar runs into go in BotBar.log, next to the settings. A bug report sends the end of it.
+$errorLogPath = Join-Path $PSScriptRoot 'BotBar.log'
+function Write-ErrorLog([string]$text) {
+    try {
+        # Kept small: past 256 KB only the newest part is kept
+        if ((Test-Path $errorLogPath) -and (Get-Item $errorLogPath).Length -gt 256KB) {
+            $old = [IO.File]::ReadAllText($errorLogPath)
+            [IO.File]::WriteAllText($errorLogPath, $old.Substring([math]::Max(0, $old.Length - 64000)))
+        }
+        [IO.File]::AppendAllText($errorLogPath, "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))  BotBar $version  $text`r`n")
+    } catch {}
+}
 
 # The window is a fixed, fully transparent strip; only the pill inside it is drawn and clickable.
 # The two star columns either side of the pill decide where it sits and which way it grows.
@@ -150,8 +176,8 @@ function Format-Span($ms) {
 
 function Get-Sessions {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    foreach ($f in Get-ChildItem $sessionDir -Filter *.json -ErrorAction SilentlyContinue) {
-        try { $j = Get-Content $f.FullName -Raw -ErrorAction Stop | ConvertFrom-Json } catch { continue }
+    foreach ($f in @($sessionDir, $codexSessionDir) | ForEach-Object { Get-ChildItem $_ -Filter *.json -ErrorAction SilentlyContinue }) {
+        try { $j = Get-Content $f.FullName -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json } catch { continue }
         if (-not $j.pid) { continue }
         $proc = Get-Process -Id $j.pid -ErrorAction SilentlyContinue
         if (-not $proc) { continue }
@@ -165,7 +191,7 @@ function Get-Sessions {
         }
 
         # Claude Code writes busy / shell while working, waiting (with a waitingFor reason)
-        # when it is blocked on the user, and idle once the turn is over.
+        # when it is blocked on the user, and idle once the turn is over. CodexHook.ps1 uses the same words.
         $state = switch ("$($j.status)") {
             'busy'    { 'busy' }
             'shell'   { 'busy' }
@@ -181,7 +207,8 @@ function Get-Sessions {
 
         $folder = if ($j.cwd) { Split-Path $j.cwd -Leaf } else { '' }
         [pscustomobject]@{
-            Id     = if ($j.sessionId) { $j.sessionId } else { "$($j.pid)" }
+            Id     = if ($j.sessionId) { "$($j.tool)$($j.sessionId)" } else { "$($j.pid)" }
+            Tool   = if ($j.tool -eq 'codex') { 'Codex' } else { 'Claude Code' }
             State  = $state
             Reason = $j.waitingFor
             Name   = if ($j.name) { $j.name } else { $folder }
@@ -292,7 +319,7 @@ function New-Row($s, $status) {
     $item.Padding = '8,4,8,4'
     $item.CornerRadius = 10
     $item.Background = [Windows.Media.Brushes]::Transparent
-    $item.ToolTip = "$($s.Name)  ($($s.Folder))"
+    $item.ToolTip = "$($s.Name)  ($($s.Folder), $($s.Tool))"
     $item.Tag = $s
     $item.Cursor = [Windows.Input.Cursors]::Hand
     $item.Add_MouseEnter({ $this.Background = $brushes.ConvertFromString('#2A2A2A') })
@@ -303,6 +330,250 @@ function New-Row($s, $status) {
         $script:lastSignature = $null
         if ($this.Tag.Url) { Start-Process $this.Tag.Url } else { Show-Terminal $this.Tag.Pid }
     })
+    $item
+}
+
+# --- Codex support: BotBar's handlers in ~/.codex/hooks.json, next to any hooks you already have ---
+$codexEvents = 'UserPromptSubmit', 'PermissionRequest', 'PostToolUse', 'Stop', 'Interrupt', 'SessionEnd'
+
+function Test-OurHandler($h) { "$($h.command)" -like '*botbar\codex-hook.ps1*' }
+
+function Read-CodexHooks {
+    if (-not (Test-Path $codexHooksFile)) { return [pscustomobject]@{ hooks = [pscustomobject]@{} } }
+    $cfg = Get-Content $codexHooksFile -Raw -Encoding UTF8 | ConvertFrom-Json   # throws on a broken file: leave it alone
+    if (-not $cfg) { $cfg = [pscustomobject]@{} }
+    if (-not $cfg.hooks) { $cfg | Add-Member -Force hooks ([pscustomobject]@{}) }
+    $cfg
+}
+
+function Test-CodexHooks {
+    try {
+        $cfg = Read-CodexHooks
+        foreach ($e in $codexEvents) { if (-not @($cfg.hooks.$e | ForEach-Object { $_.hooks } | Where-Object { Test-OurHandler $_ })) { return $false } }
+        (Test-Path $codexHookScript)
+    } catch { $false }
+}
+
+# Strips BotBar's handlers from every event, dropping groups and events left empty.
+function Remove-OurHandlers($cfg) {
+    foreach ($e in @($cfg.hooks.PSObject.Properties | ForEach-Object { $_.Name })) {
+        $groups = @(foreach ($g in @($cfg.hooks.$e)) {
+            $keep = @($g.hooks | Where-Object { -not (Test-OurHandler $_) })
+            if ($keep.Count) { $g.hooks = $keep; $g }
+        })
+        if ($groups.Count) { $cfg.hooks.$e = $groups } else { $cfg.hooks.PSObject.Properties.Remove($e) }
+    }
+}
+
+function Save-CodexHooks($cfg) {
+    New-Item -ItemType Directory -Force $codexHome | Out-Null
+    $backup = "$codexHooksFile.botbar-backup"
+    if ((Test-Path $codexHooksFile) -and -not (Test-Path $backup)) { Copy-Item $codexHooksFile $backup }
+    [IO.File]::WriteAllText($codexHooksFile, ($cfg | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding $false))
+}
+
+# Copies the hook script to a fixed place under ~/.codex, so hooks.json keeps working wherever
+# BotBar itself runs from. Only rewrites it when it changed.
+function Copy-CodexHookScript {
+    $src = Join-Path $PSScriptRoot 'CodexHook.ps1'
+    if (-not (Test-Path $src)) { return }
+    $new = [IO.File]::ReadAllText($src)
+    if ((Test-Path $codexHookScript) -and [IO.File]::ReadAllText($codexHookScript) -eq $new) { return }
+    New-Item -ItemType Directory -Force (Split-Path $codexHookScript) | Out-Null
+    [IO.File]::WriteAllText($codexHookScript, $new, (New-Object Text.UTF8Encoding $true))
+}
+
+function Install-CodexHooks {
+    Copy-CodexHookScript
+    $cfg = Read-CodexHooks
+    Remove-OurHandlers $cfg
+    $command = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $codexHookScript
+    foreach ($e in $codexEvents) {
+        $handler = [ordered]@{ type = 'command'; command = $command; timeout = $(if ($e -in 'SessionEnd', 'Interrupt') { 3 } else { 10 }) }
+        # After an approval the session goes back to busy; that runs in the background so tool calls aren't slowed.
+        if ($e -eq 'PostToolUse') { $handler.async = $true }
+        $group = [pscustomobject]@{ hooks = @([pscustomobject]$handler) }
+        $cfg.hooks | Add-Member -Force $e (@(@($cfg.hooks.$e) | Where-Object { $_ }) + $group)
+    }
+    Save-CodexHooks $cfg
+}
+
+function Uninstall-CodexHooks {
+    $cfg = Read-CodexHooks
+    Remove-OurHandlers $cfg
+    Save-CodexHooks $cfg
+    Remove-Item $codexSessionDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Keep the installed copy of the hook script current when a newer BotBar runs.
+if (Test-CodexHooks) { try { Copy-CodexHookScript } catch {} }
+
+# --- Updates: compares against the latest GitHub release and can install its BotBar.exe ---
+# BOTBAR_RELEASE_API points the checker somewhere else, for testing with a fake release.
+$releaseApi  = if ($env:BOTBAR_RELEASE_API) { $env:BOTBAR_RELEASE_API } else { 'https://api.github.com/repos/Nvnx/Botbar/releases/latest' }
+$releasePage = 'https://github.com/Nvnx/Botbar/releases/latest'
+$installDir  = Join-Path $env:LOCALAPPDATA 'Programs\BotBar'
+# BotBar-Portable.exe says where it is. Clear it so programs BotBar opens don't inherit it.
+$portableExe = $env:BOTBAR_PORTABLE_EXE
+$env:BOTBAR_PORTABLE_EXE = $null
+$portable    = [bool]($portableExe -and (Test-Path $portableExe) -and $PSScriptRoot -eq (Join-Path (Split-Path $portableExe) 'BotBar-data'))
+# The exe an update replaces: the installed BotBar.exe, or the portable exe itself.
+# A git clone or unzipped folder has none, so you update it yourself.
+$selfExe     = if ($portable) { $portableExe } elseif ($PSScriptRoot -eq $installDir) { Join-Path $installDir 'BotBar.exe' } else { $null }
+$exeInstall  = [bool]$selfExe
+$assetName   = if ($portable) { 'BotBar-Portable.exe' } else { 'BotBar.exe' }
+$script:update     = $null    # @{ Version; Url; Digest; Page } once a newer release is known
+$script:job        = $null    # the check or download running in the background
+$script:installing = $false
+$script:restartWith = $null   # the new BotBar.exe to start once this copy has exited
+
+function Test-Newer($tag) { try { [version]("$tag" -replace '^v') -gt [version]$version } catch { $false } }
+
+function Show-Message($text, $icon = 'Information') { [void][Windows.MessageBox]::Show($text, 'BotBar', 'OK', $icon) }
+
+# Web requests run on a background runspace so the notch never freezes; the 1-second timer
+# collects the result through Receive-Job.
+function Start-Background($kind, $asked, [scriptblock]$work, $arguments) {
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript($work)
+    foreach ($a in $arguments) { [void]$ps.AddArgument($a) }
+    $script:job = @{ Kind = $kind; Asked = $asked; Ps = $ps; Handle = $ps.BeginInvoke() }
+}
+
+function Start-UpdateCheck([switch]$Asked) {
+    if ($script:job) { if ($Asked) { Show-Message 'BotBar is already checking for updates.' }; return }
+    Start-Background 'check' ([bool]$Asked) {
+        param($api, $agent)
+        $ErrorActionPreference = 'Stop'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        try { Invoke-RestMethod $api -UseBasicParsing -TimeoutSec 20 -Headers @{ 'User-Agent' = $agent; Accept = 'application/vnd.github+json' } }
+        catch {
+            # 404 = nothing published yet, which just means there's nothing newer.
+            if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) { [pscustomobject]@{ assets = @() } } else { throw }
+        }
+    } @($releaseApi, "BotBar/$version")
+}
+
+function Install-Update {
+    $u = $script:update
+    if (-not $u -or $script:installing -or $script:job) { return }
+    # Without a published checksum the download can't be checked, so only offer the page.
+    if (-not $exeInstall -or $u.Digest -notmatch '^sha256:[0-9a-fA-F]{64}$') { Start-Process $u.Page; return }
+    $script:installing = $true
+    $script:lastSignature = $null
+    Start-Background 'download' $false {
+        param($url, $out, $agent)
+        $ErrorActionPreference = 'Stop'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest $url -OutFile $out -UseBasicParsing -TimeoutSec 120 -Headers @{ 'User-Agent' = $agent }
+    } @($u.Url, "$selfExe.download", "BotBar/$version")
+}
+
+function Receive-Background {
+    $j = $script:job
+    if (-not $j -or -not $j.Handle.IsCompleted) { return }
+    $script:job = $null
+    $result = $null; $failure = $null
+    try { $result = @($j.Ps.EndInvoke($j.Handle))[0] }
+    catch { $failure = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message } }
+    finally { $j.Ps.Dispose() }
+    $script:lastSignature = $null
+    if ($j.Kind -eq 'check') { Complete-Check $result $failure $j.Asked } else { Complete-Download $failure }
+}
+
+function Complete-Check($r, $failure, $asked) {
+    $now = Get-Date
+    if ($failure) {
+        # Offline or GitHub unreachable: try again in an hour rather than tomorrow.
+        $settings.LastUpdateCheck = $now.AddHours(-23).ToString('o'); Save-Settings
+        Write-ErrorLog "Update check failed: $failure"
+        if ($asked) { Show-Message "Couldn't check for updates.`n`n$failure" 'Warning' }
+        return
+    }
+    $settings.LastUpdateCheck = $now.ToString('o'); Save-Settings
+    # Only a release carrying this kind of exe (installed or portable), from this repo's own downloads, counts.
+    $asset = @($r.assets | Where-Object { $_.name -eq $assetName -and "$($_.browser_download_url)" -like 'https://github.com/Nvnx/Botbar/releases/download/*' })[0]
+    if ($r -and (Test-Newer $r.tag_name) -and $asset) {
+        $script:update = @{
+            Version = "$($r.tag_name)" -replace '^v'
+            Url     = $asset.browser_download_url
+            Digest  = "$($asset.digest)"
+            Page    = if ("$($r.html_url)" -like 'https://github.com/Nvnx/Botbar/releases/*') { $r.html_url } else { $releasePage }
+        }
+        if ($asked) {
+            $what = if ($exeInstall) { 'Install it now? BotBar restarts by itself.' } else { 'Open the download page?' }
+            $answer = [Windows.MessageBox]::Show("BotBar $($script:update.Version) is available (you have $version).`n`n$what", 'BotBar', 'YesNo', 'Information')
+            if ($answer -eq 'Yes') { Install-Update }
+        }
+    } else {
+        $script:update = $null
+        if ($asked) { Show-Message "BotBar is up to date (version $version)." }
+    }
+}
+
+function Complete-Download($failure) {
+    $file = "$selfExe.download"
+    $problem = $failure
+    if (-not $problem) {
+        # Must be a Windows program, and match the checksum GitHub publishes for the file.
+        $head = [byte[]]::new(2)
+        try { $fs = [IO.File]::OpenRead($file); [void]$fs.Read($head, 0, 2); $fs.Close() } catch {}
+        if ([Text.Encoding]::ASCII.GetString($head) -ne 'MZ') { $problem = "the download isn't a program" }
+        elseif ($script:update.Digest -notmatch '^sha256:([0-9a-fA-F]{64})$') {
+            $problem = "the release has no published checksum to check it against"
+        }
+        elseif ((Get-FileHash $file -Algorithm SHA256).Hash -ne $Matches[1].ToUpper()) {
+            $problem = "the download doesn't match its published checksum"
+        }
+    }
+    if ($problem) {
+        Remove-Item $file -ErrorAction SilentlyContinue
+        $script:installing = $false
+        $script:update.Failed = $true     # don't keep retrying an automatic install of a bad release
+        Write-ErrorLog "Update to $($script:update.Version) failed: $problem"
+        Show-Message "BotBar couldn't install the update: $problem.`n`nYou can download it from $releasePage" 'Warning'
+        return
+    }
+    try { Move-Item -Force $file $selfExe }
+    catch {
+        Remove-Item $file -ErrorAction SilentlyContinue
+        $script:installing = $false
+        $script:update.Failed = $true
+        Write-ErrorLog "Update to $($script:update.Version) couldn't replace the exe: $($_.Exception.Message)"
+        Show-Message "BotBar couldn't replace $selfExe.`n`n$($_.Exception.Message)" 'Warning'
+        return
+    }
+    # The new exe unpacks the new scripts and starts them once this copy has let go of the single-instance lock.
+    $script:restartWith = $selfExe
+    $window.Close()
+}
+
+# Called every second: runs the daily check and, in Auto mode, installs once nothing is running.
+function Update-Updates {
+    Receive-Background
+    if ($settings.UpdateMode -eq 'Off') { return }
+    $last = try { [datetime]::Parse($settings.LastUpdateCheck) } catch { [datetime]::MinValue }
+    if (-not $script:job -and ((Get-Date) - $last).TotalHours -ge 24) { Start-UpdateCheck }
+    if ($settings.UpdateMode -eq 'Auto' -and $exeInstall -and $script:update -and -not $script:update.Failed -and
+        $script:update.Digest -match '^sha256:[0-9a-fA-F]{64}$' -and
+        $script:active -eq 0 -and -not $script:alerts -and -not $menu.IsOpen) { Install-Update }
+}
+
+# The line at the foot of the open list when a new version is out. Clicking it installs.
+function New-UpdateRow {
+    $label = if ($script:installing) { "Updating to BotBar $($script:update.Version)$([char]0x2026)" }
+             elseif ($exeInstall) { "BotBar $($script:update.Version) is available $([char]0xB7) click to update" }
+             else { "BotBar $($script:update.Version) is available $([char]0xB7) click to download" }
+    $item = New-Object Windows.Controls.Border
+    $item.Child = New-Text $label $colors.busy '0'
+    $item.Padding = '8,4,8,4'
+    $item.Margin = '0,4,0,0'
+    $item.CornerRadius = 10
+    $item.Background = [Windows.Media.Brushes]::Transparent
+    $item.Cursor = [Windows.Input.Cursors]::Hand
+    $item.Add_MouseEnter({ $this.Background = $brushes.ConvertFromString('#2A2A2A') })
+    $item.Add_MouseLeave({ $this.Background = [Windows.Media.Brushes]::Transparent })
+    $item.Add_MouseLeftButtonUp({ Install-Update })
     $item
 }
 
@@ -415,7 +686,8 @@ function Update-Bar {
     $sessions = @($all | Where-Object { $settings.ShowDone -or $_.State -ne 'done' } |
         Sort-Object @{ Expression = { $order.IndexOf($_.State) } }, @{ Expression = 'Since'; Descending = $true })
     $signature = (@($sessions | ForEach-Object { "$($_.State)|$($_.Unseen)|$($_.Name)|$($_.Age)|$($_.Reason)" }) +
-                  @($script:alerts | ForEach-Object { "alert|$($_.Session.Id)|$($_.Session.State)" })) -join "`n"
+                  @($script:alerts | ForEach-Object { "alert|$($_.Session.Id)|$($_.Session.State)" }) +
+                  @("update|$($script:update.Version)|$($script:installing)")) -join "`n"
     if ($signature -eq $script:lastSignature) { return }
     $script:lastSignature = $signature
 
@@ -430,7 +702,7 @@ function Update-Bar {
 
     if (-not $sessions) {
         [void]$summary.Children.Add((New-Dot 'none'))
-        $text = if ($settings.ShowDone) { 'No Claude sessions' } else { 'Nothing in progress' }
+        $text = if ($settings.ShowDone) { 'No sessions' } else { 'Nothing in progress' }
         [void]$details.Children.Add((New-Text $text '#888888' '8,0,8,6'))
     } elseif ($sessions.Count -le $maxDots) {
         # One dot per session, in the same order as the list.
@@ -453,6 +725,7 @@ function Update-Bar {
     }
 
     foreach ($s in $sessions) { [void]$details.Children.Add((New-Row $s (Get-Status $s))) }
+    if ($script:update) { [void]$details.Children.Add((New-UpdateRow)) }
 
     Set-Open $alertsPanel $script:alerts -Refit
     Set-Open $details $detailsBox.Tag -Refit
@@ -603,6 +876,364 @@ $pill.Add_MouseLeftButtonUp({
     Set-Position
 })
 
+# --- Bug reports: a small window that sends a log, with an optional note and email, to nvnx.dev ---
+# BOTBAR_BUG_API points it somewhere else, for testing with a fake server.
+$bugReportApi  = if ($env:BOTBAR_BUG_API) { $env:BOTBAR_BUG_API } else { 'https://nvnx.dev/api/bug-report' }
+$bugMessageMax = 4000      # characters
+$bugContactMax = 200
+$bugLogMax     = 60000
+$bugBodyMax    = 100000    # bytes
+$script:report       = $null   # the open report window and its controls
+$script:reportDraft  = $null   # note and email, kept if the window is closed while sending
+$script:reportSend   = $null   # the send running in the background
+
+# Takes the profile path, account name and computer name out of text that leaves the PC.
+function Hide-Names([string]$text) {
+    if (-not $text) { return $text }
+    $homes = @(@($env:USERPROFILE, [Environment]::GetFolderPath('UserProfile')) |
+        Where-Object { $_ -and $_.Length -gt 3 } | ForEach-Object { $_.TrimEnd('\', '/') } |
+        Select-Object -Unique | Sort-Object { $_.Length } -Descending)
+    foreach ($h in $homes) {
+        # As written, with forward slashes, and with doubled backslashes as JSON writes it
+        foreach ($form in $h, ($h -replace '\\', '/'), ($h -replace '\\', '\\')) {
+            $text = [regex]::Replace($text, [regex]::Escape($form), '<profile>', 'IgnoreCase')
+        }
+    }
+    # Other spellings of a user folder, such as the short NAME~1 form
+    $text = [regex]::Replace($text, '(?i)\b(users(?:\\{1,2}|/))[^\\/\r\n"''<>:]+', '$1<user>')
+    $names = @(@{ Name = $env:USERNAME; As = '<user>' })
+    foreach ($h in $homes) { $names += @{ Name = (Split-Path $h -Leaf); As = '<user>' } }
+    $names += @{ Name = $env:COMPUTERNAME; As = '<computer>' }, @{ Name = $env:USERDOMAIN; As = '<computer>' }
+    foreach ($n in $names) {
+        if ("$($n.Name)".Length -gt 1) {
+            $text = [regex]::Replace($text, '(?<![^\W_])' + [regex]::Escape($n.Name) + '(?![^\W_])', $n.As, 'IgnoreCase')
+        }
+    }
+    $text
+}
+
+# BotBar, Windows and display details, then the end of the error log.
+function Get-ReportLog {
+    $build = if ($portable) { 'portable exe' } elseif ($exeInstall) { 'installed exe' } else { 'script' }
+    $lines = @("BotBar $version ($build)")
+    $os = [Environment]::OSVersion.Version
+    try {
+        $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        $number = [int]$cv.CurrentBuildNumber
+        $lines += "Windows $(if ($number -ge 22000) { 11 } else { $os.Major }) $($cv.DisplayVersion) (version $($os.Major).$($os.Minor).$number.$($cv.UBR))"
+    } catch { $lines += "Windows (version $os)" }
+    try { $lines += 'Display scale: {0}%' -f [math]::Round([Windows.Media.VisualTreeHelper]::GetDpi($window).DpiScaleX * 100) } catch {}
+    $screens = @([System.Windows.Forms.Screen]::AllScreens)
+    $lines += "Monitors: $($screens.Count)"
+    $i = 0
+    foreach ($s in $screens) {
+        $i++
+        $b = $s.Bounds
+        $lines += "  ${i}: $($b.Width)x$($b.Height) at $($b.X),$($b.Y)$(if ($s.Primary) { ' (primary)' })"
+    }
+    $codex = try { if (Test-CodexHooks) { 'on' } else { 'off' } } catch { 'unknown' }
+    $lines += "Position: $($settings.Position); updates: $($settings.UpdateMode); Codex tracking: $codex"
+    $lines += '', '--- error log ---'
+    $head = ($lines -join "`n") + "`n"
+    $errors = ''
+    if (Test-Path $errorLogPath) {
+        try { $errors = [IO.File]::ReadAllText($errorLogPath) } catch { $errors = '(the error log could not be read)' }
+    }
+    # Names are hidden before trimming, so a cut can't leave half a path unrecognised
+    $errors = Hide-Names $errors
+    if (-not "$errors".Trim()) { $errors = 'no errors logged' }
+    $room = $bugLogMax - $head.Length
+    if ($errors.Length -gt $room) { $errors = $errors.Substring($errors.Length - $room) }
+    $head + $errors
+}
+
+# The JSON to send, as UTF-8. The oldest log text is dropped if it is too large.
+function New-ReportBody($message, $log, $contact) {
+    $mark = "--- error log ---`n"
+    $ver = "$version"
+    if ($ver.Length -gt 40) { $ver = $ver.Substring(0, 40) }
+    while ($true) {
+        $json = [ordered]@{ app = 'BotBar'; version = $ver; message = $message; log = $log; contact = $contact } | ConvertTo-Json -Compress
+        $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+        if ($bytes.Length -le $bugBodyMax -or -not $log) { return ,$bytes }
+        # A character is at most 6 bytes of JSON, so this never drops too much
+        $cut = [math]::Max(1, [math]::Floor(($bytes.Length - $bugBodyMax) / 6))
+        $at = $log.IndexOf($mark)
+        $from = if ($at -ge 0) { $at + $mark.Length } else { 0 }
+        if ($log.Length - $from -gt $cut) { $log = $log.Substring(0, $from) + $log.Substring($from + $cut) }
+        elseif ($log.Length -gt $cut) { $log = $log.Substring($cut) }
+        else { $log = '' }
+    }
+}
+
+# Posts the report on a background runspace so the bar never freezes; a timer on the
+# report window collects the answer. Gives '' once the server has accepted it, else text to show.
+function Start-ReportSend($bytes) {
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript({
+        param($url, $body, $agent)
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        function Read-Reply($response) {
+            try {
+                $reader = New-Object IO.StreamReader ($response.GetResponseStream(), [Text.Encoding]::UTF8)
+                try { $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Close() }
+            } catch { $null }
+        }
+        function Get-ServerError($reply) {
+            $e = $reply.error
+            if ($e -is [string] -and $e.Trim()) { $e = $e.Trim(); if ($e.Length -gt 300) { $e.Substring(0, 300) } else { $e } }
+        }
+        try {
+            $req = [Net.HttpWebRequest]::Create($url)
+            $req.Method = 'POST'
+            $req.ContentType = 'application/json'
+            $req.UserAgent = $agent
+            $req.Timeout = 20000
+            $req.ReadWriteTimeout = 20000
+            $req.ContentLength = $body.Length
+            $stream = $req.GetRequestStream()
+            $stream.Write($body, 0, $body.Length)
+            $stream.Close()
+            $res = $req.GetResponse()
+            try { $code = [int]$res.StatusCode; $reply = Read-Reply $res } finally { $res.Close() }
+            if ($code -eq 201 -and $reply.ok -is [bool] -and $reply.ok) { return @{ Error = '' } }
+            $said = Get-ServerError $reply
+            if ($said) { @{ Error = $said } } else { @{ Error = "The server didn't confirm that it received the report." } }
+        } catch {
+            $ex = $_.Exception
+            while ($ex -and $ex -isnot [Net.WebException] -and $ex.InnerException) { $ex = $ex.InnerException }
+            if ($ex -is [Net.WebException] -and $ex.Response) {
+                $code = [int]$ex.Response.StatusCode
+                $said = Get-ServerError (Read-Reply $ex.Response)
+                $ex.Response.Close()
+                if ($said) { @{ Error = $said } } else { @{ Error = "The server couldn't take the report (error $code)." } }
+            } elseif ($ex -is [Net.WebException]) {
+                @{ Error = "Couldn't reach the server. Check your internet connection."; Detail = $ex.Message }
+            } else {
+                @{ Error = 'Something went wrong while sending the report.'; Detail = $_.Exception.Message }
+            }
+        }
+    })
+    [void]$ps.AddArgument($bugReportApi)
+    [void]$ps.AddArgument($bytes)
+    [void]$ps.AddArgument("BotBar/$version")
+    $script:reportSend = @{ Ps = $ps; Handle = $ps.BeginInvoke() }
+    $poll = New-Object Windows.Threading.DispatcherTimer
+    $poll.Interval = [TimeSpan]::FromMilliseconds(150)
+    $poll.Add_Tick({ if ($script:reportSend.Handle.IsCompleted) { $this.Stop(); Complete-ReportSend } })
+    $poll.Start()
+}
+
+function Complete-ReportSend {
+    $j = $script:reportSend
+    $script:reportSend = $null
+    $result = $null
+    try { $result = @($j.Ps.EndInvoke($j.Handle))[0] } catch { $result = @{ Error = 'Something went wrong while sending the report.'; Detail = $_.Exception.Message } }
+    finally { $j.Ps.Dispose() }
+    if (-not $result) { $result = @{ Error = 'Something went wrong while sending the report.' } }
+    $error_ = "$($result.Error)"
+    if ($error_) { Write-ErrorLog "Bug report not sent: $error_$(if ($result.Detail) { " ($($result.Detail))" })" }
+    else { $script:reportDraft = $null }
+    $r = $script:report
+    if ($r) { & $r.Done $error_ }
+    elseif ($error_) { Show-Message "Your bug report wasn't sent: $error_`n`nOpen Report a bug to try again." 'Warning' }
+    else { Show-Message 'Your bug report was sent. Thank you!' }
+}
+
+function Get-CleanText([string]$text) {
+    ([regex]::Replace("$text", '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]', '') -replace "`r`n", "`n").Trim()
+}
+
+# Open the report window, or bring the open one forward.
+function Show-ReportWindow {
+    if ($script:report) { $w = $script:report.Window; $w.WindowState = 'Normal'; [void]$w.Activate(); return }
+    [xml]$x = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Report a bug" Width="360" SizeToContent="Height" ResizeMode="NoResize" ShowInTaskbar="False"
+        WindowStartupLocation="CenterScreen" Background="#141414" Foreground="#FFFFFF"
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+  <Window.Resources>
+    <Style TargetType="TextBox">
+      <Setter Property="Background" Value="#1F1F1F"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="CaretBrush" Value="#FFFFFF"/>
+      <Setter Property="SelectionBrush" Value="#4DA3FF"/>
+      <Setter Property="BorderBrush" Value="#333333"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="6,5"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TextBox">
+            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="4">
+              <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" Focusable="False"
+                            HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <Trigger Property="IsKeyboardFocused" Value="True">
+          <Setter Property="BorderBrush" Value="#4DA3FF"/>
+        </Trigger>
+        <Trigger Property="IsReadOnly" Value="True">
+          <Setter Property="Foreground" Value="#B8B8B8"/>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style TargetType="Button">
+      <Setter Property="FontFamily" Value="Segoe UI Semibold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border Background="{TemplateBinding Background}" CornerRadius="4" Padding="14,5">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+  <StackPanel Margin="16,10,16,16">
+    <TextBlock Text="Send a bug report" FontFamily="Segoe UI Semibold" FontSize="16"/>
+    <TextBlock Text="A log is included. A note helps us find the problem." Foreground="#B8B8B8" FontSize="12" Margin="0,2,0,12"/>
+    <Grid>
+      <TextBox Name="Note" Height="76" TextWrapping="Wrap" AcceptsReturn="True" AcceptsTab="False"/>
+      <TextBlock Name="NoteHint" Text="What happened? (optional)" Foreground="#7A7A7A" IsHitTestVisible="False" Margin="9,6,0,0"/>
+    </Grid>
+    <Grid Margin="0,8,0,0">
+      <TextBox Name="Contact"/>
+      <TextBlock Name="ContactHint" Text="Email, if you'd like a reply (optional)" Foreground="#7A7A7A" IsHitTestVisible="False" Margin="9,6,0,0"/>
+    </Grid>
+    <TextBlock Foreground="#7A7A7A" FontSize="11" TextWrapping="Wrap" Margin="0,10,0,0"
+               Text="Sends your note, email and a log to nvnx.dev: BotBar and Windows versions, displays, a few settings and recent errors. Your user, profile folder and PC names are hidden."/>
+    <TextBlock Name="Status" FontSize="12" TextWrapping="Wrap" Margin="0,10,0,0" Visibility="Collapsed"/>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+      <Button Name="Cancel" Content="Cancel" Background="#141414" Foreground="#B8B8B8" Margin="0,0,6,0"/>
+      <Button Name="Send" Content="Send report" Background="#2B7FD9" Foreground="#FFFFFF"/>
+    </StackPanel>
+  </StackPanel>
+</Window>
+'@
+    $w = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $x))
+    $r = @{ Window = $w }
+    foreach ($n in 'Note', 'NoteHint', 'Contact', 'ContactHint', 'Status', 'Cancel', 'Send') { $r[$n] = $w.FindName($n) }
+    $r.Colors = @{ Send = '#2B7FD9'; SendLit = '#4DA3FF'; Cancel = '#141414'; CancelLit = '#262626'; Off = '#333333' }
+    $script:report = $r
+
+    # Dark title bar in the window's own colour (Windows 11; older versions ignore it)
+    $w.Add_SourceInitialized({
+        $hwnd = (New-Object Windows.Interop.WindowInteropHelper $this).Handle
+        foreach ($a in @(@(20, 1), @(35, 0x141414), @(36, 0xB8B8B8), @(34, 0x333333))) {
+            $v = [int]$a[1]
+            try { [void][BotBar.Native]::DwmSetWindowAttribute($hwnd, $a[0], [ref]$v, 4) } catch {}
+        }
+        # No icon at all: a dialog frame with its icons cleared shows none in the title bar.
+        # The window stays off the taskbar, which would otherwise show PowerShell's icon.
+        try {
+            [void][BotBar.Native]::SetWindowLong($hwnd, -20, ([BotBar.Native]::GetWindowLong($hwnd, -20) -bor 0x1))   # WS_EX_DLGMODALFRAME
+            foreach ($size in 0, 1) { [void][BotBar.Native]::SendMessage($hwnd, 0x80, [IntPtr]$size, [IntPtr]::Zero) }   # WM_SETICON small, big
+            [void][BotBar.Native]::SetWindowPos($hwnd, [IntPtr]::Zero, 0, 0, 0, 0, 0x27)   # NOSIZE|NOMOVE|NOZORDER|FRAMECHANGED
+        } catch {}
+    })
+
+    $draft = if ($script:reportDraft) { $script:reportDraft } else { @('', '') }
+    $r.Note.Text = $draft[0]
+    $r.Contact.Text = $draft[1]
+    $r.Note.Add_TextChanged({ $script:report.NoteHint.Visibility = if ($this.Text) { 'Collapsed' } else { 'Visible' } })
+    $r.Contact.Add_TextChanged({ $script:report.ContactHint.Visibility = if ($this.Text) { 'Collapsed' } else { 'Visible' } })
+    if ($r.Note.Text) { $r.NoteHint.Visibility = 'Collapsed' }
+    if ($r.Contact.Text) { $r.ContactHint.Visibility = 'Collapsed' }
+    # Put each hint exactly where the box draws its first character, so the cursor
+    # sits right before the hint's first letter instead of over it.
+    $w.Add_ContentRendered({
+        $r = $script:report
+        foreach ($pair in @(@($r.Note, $r.NoteHint), @($r.Contact, $r.ContactHint))) {
+            try {
+                $box, $hint = $pair
+                $at = $box.GetRectFromCharacterIndex(0)
+                if (-not $at.IsEmpty -and $at.Left -ge 0) { $hint.Margin = New-Object Windows.Thickness ($at.Left, $at.Top, 0, 0) }
+            } catch {}
+        }
+    })
+
+    $r.Say = {
+        param($text, $color = '#B8B8B8')
+        $s = $script:report.Status
+        $s.Text = $text
+        $s.Foreground = $brushes.ConvertFromString($color)
+        $s.Visibility = if ($text) { 'Visible' } else { 'Collapsed' }
+    }
+    $r.Busy = {
+        $b = $script:report.Send
+        $b.IsEnabled = $false
+        $b.Background = $brushes.ConvertFromString($script:report.Colors.Off)
+        $b.Foreground = $brushes.ConvertFromString('#7A7A7A')
+        & $script:report.Say "Sending$([char]0x2026)"
+    }
+    $r.Done = {
+        param($problem)
+        $c = $script:report
+        if (-not $problem) {
+            & $c.Say "$([char]0x2713)  Report sent. Thank you!" '#3DDC84'
+            $c.Cancel.Content = 'Close'
+            $c.Send.Visibility = 'Collapsed'
+            $c.Note.IsReadOnly = $true
+            $c.Contact.IsReadOnly = $true
+            [void]$c.Cancel.Focus()
+        } else {
+            $c.Send.IsEnabled = $true
+            $c.Send.Background = $brushes.ConvertFromString($c.Colors.Send)
+            $c.Send.Foreground = $brushes.ConvertFromString('#FFFFFF')
+            & $c.Say $problem '#FF8F8F'
+        }
+    }
+    $r.Submit = {
+        $c = $script:report
+        if ($script:reportSend -or -not $c.Send.IsEnabled -or $c.Send.Visibility -ne 'Visible') { return }
+        $note = Get-CleanText $c.Note.Text
+        $who  = Get-CleanText $c.Contact.Text
+        if ($note.Length -gt $bugMessageMax) { & $c.Say "The note is too long ($($note.Length) of $bugMessageMax characters)." '#FFB020'; return }
+        if ($who.Length -gt $bugContactMax) { & $c.Say "The email is too long (limit $bugContactMax characters)." '#FFB020'; return }
+        & $c.Busy
+        try { $body = New-ReportBody $note (Get-ReportLog) $who }
+        catch {
+            Write-ErrorLog "Bug report not prepared: $($_.Exception.Message)"
+            & $c.Done 'Something went wrong while preparing the report.'
+            return
+        }
+        Start-ReportSend $body
+    }
+
+    foreach ($pair in @(@($r.Send, 'Send'), @($r.Cancel, 'Cancel'))) {
+        $pair[0].Tag = $pair[1]
+        $pair[0].Add_MouseEnter({ if ($this.IsEnabled) { $this.Background = $brushes.ConvertFromString($script:report.Colors["$($this.Tag)Lit"]) } })
+        $pair[0].Add_MouseLeave({ if ($this.IsEnabled) { $this.Background = $brushes.ConvertFromString($script:report.Colors[$this.Tag]) } })
+    }
+    $r.Send.Add_Click({ & $script:report.Submit })
+    $r.Cancel.Add_Click({ $script:report.Window.Close() })
+    $w.Add_PreviewKeyDown({
+        $k = $args[1]
+        if ($k.Key -eq 'Escape') { $k.Handled = $true; $this.Close() }
+        elseif ($k.Key -eq 'Return' -and (([Windows.Input.Keyboard]::Modifiers -band 'Control') -or $k.OriginalSource -eq $script:report.Contact)) {
+            $k.Handled = $true; & $script:report.Submit
+        }
+    })
+    $w.Add_Closed({
+        # Closed while sending: keep the text in case it fails
+        $c = $script:report
+        $script:reportDraft = if ($script:reportSend) { @($c.Note.Text, $c.Contact.Text) } else { $null }
+        $script:report = $null
+    })
+
+    if ($script:reportSend) { & $r.Busy }   # reopened before an earlier send finished
+    $w.Add_ContentRendered({ [void]$script:report.Note.Focus() })
+    $w.Show()
+    [void]$w.Activate()
+}
+
 # --- Right-click menu ---
 function Add-MenuItem($parent, $header, $checked, $action) {
     $item = New-Object Windows.Controls.MenuItem
@@ -630,6 +1261,12 @@ $preview.Add_Tick({ $preview.Stop(); try { $players.waiting.Play() } catch {} })
 
 function Build-Menu {
     $menu.Items.Clear()
+
+    if ($script:update -and -not $script:installing) {
+        $label = if ($exeInstall) { "Update to BotBar $($script:update.Version)" } else { "Download BotBar $($script:update.Version)" }
+        [void](Add-MenuItem $menu $label $false { Install-Update })
+        [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
+    }
 
     if ($script:unseen) {
         [void](Add-MenuItem $menu 'Mark all as seen' $false {
@@ -667,12 +1304,48 @@ function Build-Menu {
 
     Add-Toggle 'Play a sound on alerts' 'Sound'
     [void](Add-MenuItem $menu 'Preview sounds' $false { try { $players.done.Play() } catch {}; $preview.Start() })
+    if ((Test-Path $codexHome) -or (Test-CodexHooks)) {
+        [void](Add-MenuItem $menu 'Track Codex sessions' (Test-CodexHooks) {
+            try {
+                if (Test-CodexHooks) { Uninstall-CodexHooks }
+                else {
+                    Install-CodexHooks
+                    [void][Windows.MessageBox]::Show(
+                        "BotBar added its hooks to $codexHooksFile.`n`nCodex asks you to trust new hooks before they run: open Codex and run /hooks (or Settings > Hooks in the app) and trust the BotBar ones. Sessions then show up once you send a prompt.",
+                        'BotBar', 'OK', 'Information')
+                }
+            } catch {
+                Write-ErrorLog "Codex hooks not changed: $($_.Exception.Message)"
+                [void][Windows.MessageBox]::Show("Couldn't update $codexHooksFile`n`n$($_.Exception.Message)", 'BotBar', 'OK', 'Warning')
+            }
+            $script:lastSignature = $null
+            Update-Bar
+        })
+    }
+    $updates = Add-MenuItem $menu 'Updates'
+    [void](Add-MenuItem $updates 'Check for updates now' $false { Start-UpdateCheck -Asked })
+    [void]$updates.Items.Add((New-Object Windows.Controls.Separator))
+    $modes = [ordered]@{ Auto = 'Install updates automatically'; Notify = 'Tell me when one is out'; Off = "Don't check for updates" }
+    foreach ($m in $modes.Keys) {
+        $item = Add-MenuItem $updates $modes[$m] ($settings.UpdateMode -eq $m) { $settings.UpdateMode = $this.Tag; Save-Settings }
+        $item.Tag = $m
+        # Only the exe versions can replace themselves; a cloned or unzipped copy is updated by hand.
+        if ($m -eq 'Auto' -and -not $exeInstall) { $item.IsEnabled = $false; $item.Header = "$($modes[$m]) (exe versions only)" }
+    }
+    [void]$updates.Items.Add((New-Object Windows.Controls.Separator))
+    $about = Add-MenuItem $updates "BotBar $version$(if ($portable) { ' (portable)' })" $false
+    $about.IsEnabled = $false
+    [void](Add-MenuItem $menu 'Report a bug' $false { Show-ReportWindow })
     [void](Add-MenuItem $menu 'Start with Windows' (Test-Path $startupLink) {
         if (Test-Path $startupLink) { Remove-Item $startupLink }
         else {
             $link = (New-Object -ComObject WScript.Shell).CreateShortcut($startupLink)
-            $link.TargetPath = 'wscript.exe'
-            $link.Arguments = '"{0}"' -f (Join-Path $PSScriptRoot 'BotBar.vbs')
+            # The portable copy starts through its exe, so it still knows it's portable after a restart.
+            if ($portable) { $link.TargetPath = $portableExe }
+            else {
+                $link.TargetPath = 'wscript.exe'
+                $link.Arguments = '"{0}"' -f (Join-Path $PSScriptRoot 'BotBar.vbs')
+            }
             $link.Save()
         }
     })
@@ -709,8 +1382,11 @@ $window.Add_SourceInitialized({
 
 $timer = New-Object Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromSeconds(1)
-$timer.Add_Tick({ Update-Bar; Update-Look; if (-not $menu.IsOpen) { $window.Topmost = $true } })
+$timer.Add_Tick({ Update-Bar; Update-Look; Update-Updates; if (-not $menu.IsOpen) { $window.Topmost = $true } })
 $timer.Start()
+
+# Anything that would otherwise go unseen is written to the error log first.
+$window.Dispatcher.Add_UnhandledException({ Write-ErrorLog "Unexpected error: $($args[1].Exception)" })
 
 Update-Bar
 Update-Look
@@ -718,3 +1394,4 @@ Update-Look
 $timer.Stop()
 $hover.Stop()
 $mutex.ReleaseMutex()
+if ($script:restartWith) { Start-Process $script:restartWith }

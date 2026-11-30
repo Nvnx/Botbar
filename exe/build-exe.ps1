@@ -1,8 +1,14 @@
 <#
 .SYNOPSIS
-    Builds dist\BotBar.exe: one file that unpacks and starts BotBar.
+    Builds the two downloads, each one file that unpacks and starts BotBar:
+      dist\BotBar.exe           installs into %LOCALAPPDATA%\Programs\BotBar
+      dist\BotBar-Portable.exe  keeps everything in a BotBar-data folder next to itself
     Uses the C# compiler built into Windows (.NET Framework 4), so nothing
-    needs installing. Rebuild whenever BotBar.ps1 or BotBar.vbs changes.
+    needs installing. Rebuild whenever BotBar.ps1, BotBar.vbs or CodexHook.ps1 changes.
+
+    To release: bump $version in BotBar.ps1, run this, then publish a GitHub
+    release tagged v<version> with both exes attached under those same names.
+    That is what BotBar's update checker looks for.
 
 .EXAMPLE
     .\exe\build-exe.ps1
@@ -14,14 +20,32 @@ if (-not (Test-Path $csc)) { throw "C# compiler not found at $csc" }
 
 $dist = Join-Path $root "dist"
 New-Item -ItemType Directory -Force $dist | Out-Null
-$out = Join-Path $dist "BotBar.exe"
 
-& $csc /nologo /target:winexe /optimize+ /platform:anycpu `
-    "/out:$out" `
-    "/win32icon:$PSScriptRoot\BotBar.ico" `
-    /reference:System.Windows.Forms.dll `
-    "/resource:$root\BotBar.ps1,BotBar.ps1" `
-    "/resource:$root\BotBar.vbs,BotBar.vbs" `
-    "$PSScriptRoot\Launcher.cs"
-if ($LASTEXITCODE -ne 0) { throw "csc failed" }
-Write-Host "Built $out"
+# The exes carry the same version as the script, so the update checker and Explorer agree.
+$match = Select-String -Path "$root\BotBar.ps1" -Pattern "^\`$version\s*=\s*'(\d+(\.\d+){1,3})'" | Select-Object -First 1
+if (-not $match) { throw "No `$version line found in BotBar.ps1" }
+$version = $match.Matches[0].Groups[1].Value
+$info = Join-Path ([IO.Path]::GetTempPath()) "BotBar.AssemblyVersion.cs"
+Set-Content $info -Encoding UTF8 -Value @(
+    'using System.Reflection;'
+    "[assembly: AssemblyVersion(`"$version`")]"
+    "[assembly: AssemblyFileVersion(`"$version`")]"
+    "[assembly: AssemblyInformationalVersion(`"$version`")]"
+)
+
+foreach ($build in @{ Name = 'BotBar.exe'; Define = $null }, @{ Name = 'BotBar-Portable.exe'; Define = 'PORTABLE' }) {
+    $out = Join-Path $dist $build.Name
+    $options = @('/nologo', '/target:winexe', '/optimize+', '/platform:anycpu')
+    if ($build.Define) { $options += "/define:$($build.Define)" }
+    & $csc @options `
+        "/out:$out" `
+        "/win32icon:$PSScriptRoot\BotBar.ico" `
+        /reference:System.Windows.Forms.dll `
+        "/resource:$root\BotBar.ps1,BotBar.ps1" `
+        "/resource:$root\BotBar.vbs,BotBar.vbs" `
+        "/resource:$root\CodexHook.ps1,CodexHook.ps1" `
+        "$PSScriptRoot\Launcher.cs" $info
+    if ($LASTEXITCODE -ne 0) { Remove-Item $info; throw "csc failed building $($build.Name)" }
+    Write-Host "Built $out (version $version)"
+}
+Remove-Item $info

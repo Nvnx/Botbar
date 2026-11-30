@@ -6,11 +6,17 @@ A small notch at the top of your screen that shows what every Claude Code sessio
 
 Running several Claude sessions at once usually means flipping between windows to find out which one is still working, which one finished, and which one is stuck on a permission prompt. BotBar puts all of them in one place and lets you know when something changes.
 
-It works with both the **Claude desktop app** and the **Claude Code CLI**.
+It works with both the **Claude desktop app** and the **Claude Code CLI**, and can follow **Codex** sessions too (see [Codex](#codex)).
 
 ## Getting started
 
 You need Windows 10 or 11 and Claude Code. There's nothing to install and nothing to configure.
+
+The easiest way is to download **`BotBar.exe`** from the [latest release](https://github.com/Nvnx/Botbar/releases/latest) and run it. It can keep itself up to date.
+
+**Portable version:** download **`BotBar-Portable.exe`** instead if you don't want anything installed. Put it in any folder you can write to, such as a USB stick, and run it. Its scripts and settings go in a `BotBar-data` folder next to it, and it updates itself in place. Two things still touch the PC, and only if you tick them: **Start with Windows** adds a shortcut to your Startup folder, and **Track Codex sessions** adds a hook under `%USERPROFILE%\.codex`. Untick both before you remove it, and if you move the folder, tick them again.
+
+To run from source instead:
 
 1. Clone this repo, or download the ZIP and unzip it somewhere permanent.
 2. Double-click **`BotBar.vbs`**.
@@ -69,15 +75,53 @@ With more than eight sessions, the dots switch to a count per colour so the notc
 | Fullscreen apps | Hide under games and videos, or stay on top of them |
 | Slide away when idle | After 5 or 10 quiet minutes, or never |
 | Play a sound on alerts | Turn the chimes on or off. **Preview sounds** plays them |
+| Track Codex sessions | Show Codex sessions as well (below). Only listed if Codex is installed |
+| Updates | Check now, or choose whether BotBar installs updates itself, just tells you, or never checks (below) |
+| Report a bug | Send a bug report from BotBar itself, with an optional note and email (below) |
 | Mark all as seen | Dim every green dot at once |
 
 ![One-line rows](screenshots/closeup-oneline.png)
 
-Your settings are saved in `BotBar.settings.json`, next to the script.
+Your settings are saved in `BotBar.settings.json`, next to the script (in `BotBar-data` for the portable version).
+
+## Updates
+
+BotBar checks [GitHub releases](https://github.com/Nvnx/Botbar/releases) once a day. When a newer version is out, a line at the bottom of the list says so, and **Update to …** appears at the top of the right-click menu. Under **Updates** you can:
+
+- **Install updates automatically.** BotBar downloads the new version as soon as nothing is running or waiting, then restarts.
+- **Tell me when one is out.** This is the default.
+- **Don't check for updates.** BotBar never contacts GitHub.
+
+**Check for updates now** checks straight away and tells you the result either way. Before installing, BotBar checks that the download matches the checksum GitHub publishes for it.
+
+Automatic updates only work for `BotBar.exe` and `BotBar-Portable.exe`. If you run BotBar from a clone or an unzipped folder, it tells you when there's an update and opens the download page, and you update the folder yourself (for example with `git pull`).
+
+## Bug reports
+
+Right-click the notch and choose **Report a bug**. A small window opens where you can say what happened and leave an email if you'd like a reply. Both are optional, so **Send report** works with nothing typed. No account is needed.
+
+The report goes to nvnx.dev and includes a short log:
+
+- BotBar's version, and whether it's the installed, portable or script version
+- Your Windows version, display scale and monitor layout
+- Where the notch sits, your update setting and whether Codex tracking is on
+- The end of `BotBar.log`, where BotBar notes errors such as a failed update check (it sits next to your settings)
+
+Your profile folder, user name and PC name are replaced with placeholders before anything is sent. If sending fails, the window shows why and keeps what you typed so you can try again.
+
+## Codex
+
+Claude Code keeps a status file for every session, which is all BotBar needs. Codex doesn't, so BotBar adds a small hook to Codex that writes one.
+
+1. Right-click the notch and tick **Track Codex sessions**. BotBar adds its hooks to `%USERPROFILE%\.codex\hooks.json` and leaves any hooks you already have alone. The first time it changes that file, it saves your original as `hooks.json.botbar-backup`.
+2. Codex only runs hooks you've trusted. In the Codex CLI, run `/hooks` and trust the BotBar ones. In the Codex app, go to **Settings > Hooks**.
+3. A Codex session appears once you send it a prompt, and takes its name from that first prompt. It shows up with the same colours, alerts and chimes as everything else. Hover a row to see whether it's Claude Code or Codex.
+
+Clicking a Codex session brings its window to the front, either the Codex app or the terminal running the CLI. Untick **Track Codex sessions** to remove BotBar's hooks again.
 
 ## Good to know
 
 - **Session names** come from Claude Code. Unnamed CLI sessions get a short generated name like `botbar-a4`. Sessions with no name show their project folder.
 - **One copy at a time.** Double-clicking `BotBar.vbs` while it's running does nothing.
 - **To quit**, right-click → **Exit BotBar**.
-- **To uninstall**, untick **Start with Windows**, quit, then delete the folder.
+- **To uninstall**, untick **Start with Windows** (and **Track Codex sessions** if you use it), quit, then delete the folder.
