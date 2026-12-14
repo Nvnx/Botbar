@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: Nvnx.BotBar
+PackageVersion: 1.2.0
+PackageLocale: en-US
+Publisher: Nvnx
+PublisherUrl: https://github.com/Nvnx
+PublisherSupportUrl: https://github.com/Nvnx/Botbar/issues
+PackageName: BotBar
+PackageUrl: https://github.com/Nvnx/Botbar
+# The repository has no license file, so no rights are granted beyond using it. Change this if you add one.
+License: Proprietary
+ShortDescription: A small notch at the top of the screen that shows what every Claude Code session is doing.
+Description: |-
+  BotBar puts every Claude Code session, from the Claude desktop app, the CLI and WSL, in one notch at the
+  top of the screen: which ones are working, which finished, and which are waiting on you. It drops down
+  with a chime when something changes, and clicking a session jumps to it. It can follow Codex sessions too.
+Moniker: botbar
+Tags:
+- claude
+- claude-code
+- codex
+- notifications
+- productivity
+ReleaseNotesUrl: https://github.com/Nvnx/Botbar/releases/tag/v1.2.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

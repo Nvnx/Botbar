@@ -9,9 +9,11 @@
     (winget install JRSoftware.InnoSetup). Rebuild whenever BotBar.ps1, BotBar.vbs or
     CodexHook.ps1 changes.
 
-    To release: bump $version in BotBar.ps1, run this, then publish a GitHub
-    release tagged v<version> with BotBar-Setup.exe and BotBar-Portable.exe attached
-    under those same names. That is what BotBar's update checker looks for.
+    Releases are built by .github\workflows\release.yml when a v<version> tag is
+    pushed (see Releasing in the README); it runs this script after the tests pass.
+    Run it yourself to try a build locally. A release needs BotBar-Setup.exe and
+    BotBar-Portable.exe attached under those same names: that is what BotBar's
+    update checker looks for.
 
 .EXAMPLE
     .\exe\build-exe.ps1

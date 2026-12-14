@@ -1,0 +1,106 @@
+# Builds and publishes a BotBar release, and only that. It runs when a version tag such as v1.2.0
+# is pushed, never on ordinary pushes or pull requests, so nothing unfinished gets built or published.
+#
+# 1. test:    checks the tag matches $version in BotBar.ps1, then runs the Pester tests.
+# 2. release: only if every test passed, builds BotBar-Setup.exe and BotBar-Portable.exe, publishes
+#             them with their SHA-256 checksums as the GitHub release for the tag, and keeps the
+#             winget manifests for that release as a download on the run (nothing is sent to winget).
+#
+# BotBar's update checker reads the latest release, so publishing a release here is what offers the
+# update to everyone. To check a build by hand first, add --draft to "gh release create" below and
+# publish the draft from the Releases page when you're happy with it.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the version in BotBar.ps1
+        shell: powershell
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $line = Select-String -Path BotBar.ps1 -Pattern "^\`$version\s*=\s*'(\d+(\.\d+){1,3})'" | Select-Object -First 1
+          if (-not $line) { throw 'No $version line found in BotBar.ps1' }
+          $version = $line.Matches[0].Groups[1].Value
+          if ($env:TAG -ne "v$version") {
+            throw "The tag $env:TAG doesn't match BotBar.ps1, which says $version. Tag v$version, or bump `$version first."
+          }
+          Write-Host "Releasing BotBar $version"
+
+      - name: Install Pester 5
+        shell: powershell
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
+
+      # Windows PowerShell 5.1, the same PowerShell BotBar runs in.
+      - name: Run the tests
+        shell: powershell
+        run: .\tests\Invoke-Tests.ps1
+
+  release:
+    needs: test
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Inno Setup
+        shell: powershell
+        run: |
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw "Installing Inno Setup failed" }
+
+      - name: Build the exes and the setup
+        shell: powershell
+        run: .\exe\build-exe.ps1
+
+      - name: Write the checksums
+        shell: powershell
+        run: |
+          $lines = foreach ($f in 'BotBar-Setup.exe', 'BotBar-Portable.exe') {
+            '{0}  {1}' -f (Get-FileHash "dist\$f" -Algorithm SHA256).Hash.ToLower(), $f
+          }
+          [IO.File]::WriteAllText("$PWD\dist\SHA256SUMS.txt", ($lines -join "`n") + "`n")
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Prepare the winget manifests
+        shell: powershell
+        env:
+          TAG: ${{ github.ref_name }}
+        run: .\winget\New-WingetManifest.ps1 -Version ($env:TAG -replace '^v') -InstallerPath dist\BotBar-Setup.exe -OutDir winget-manifests
+
+      - name: Keep the winget manifests with the run
+        uses: actions/upload-artifact@v4
+        with:
+          name: winget-manifests-${{ github.ref_name }}
+          path: winget-manifests
+
+      # The asset names are the ones BotBar's update checker looks for. GitHub also publishes a
+      # SHA-256 digest for each asset, which the updater checks before installing.
+      - name: Publish the release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create $env:TAG dist\BotBar-Setup.exe dist\BotBar-Portable.exe dist\SHA256SUMS.txt `
+            --verify-tag --title "BotBar $($env:TAG -replace '^v')" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw "Creating the release failed" }

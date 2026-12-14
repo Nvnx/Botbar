@@ -21,6 +21,7 @@ namespace BotBar {
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
         [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int pid);
         [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hWnd, int attr, ref int value, int size);
         [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
     }
@@ -61,8 +62,8 @@ namespace BotBar {
 }
 '@
 
-# The release version. build-exe.ps1 stamps it on the exe; tag GitHub releases to match (v1.1.0).
-$version = '1.1.0'
+# The release version. build-exe.ps1 stamps it on the exe; tag GitHub releases to match (v1.2.0).
+$version = '1.2.0'
 
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'BotBar.SingleInstance', [ref]$createdNew)
@@ -75,6 +76,10 @@ $codexHome       = Join-Path $env:USERPROFILE '.codex'
 $codexSessionDir = if ($env:BOTBAR_CODEX_SESSIONS) { $env:BOTBAR_CODEX_SESSIONS } else { Join-Path $codexHome 'botbar-sessions' }
 $codexHooksFile  = Join-Path $codexHome 'hooks.json'
 $codexHookScript = Join-Path $codexHome 'botbar\codex-hook.ps1'
+# Sysnative reaches the real 64-bit wsl.exe should BotBar ever run in 32-bit PowerShell.
+$wslExe = @("$env:windir\Sysnative\wsl.exe", "$env:windir\System32\wsl.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+$aliveSeconds = 7     # how often each session's process is checked to see whether it is still running
+$wslSeconds   = 3     # how often running WSL distros are polled for session files
 $order  = 'waiting', 'busy', 'done'
 $colors = @{ waiting = '#FFB020'; busy = '#4DA3FF'; done = '#3DDC84'; seen = '#5E9C7A' }
 $alertSeconds = 6
@@ -97,6 +102,7 @@ $settings = @{
     HideAfterMinutes = 5    # slide away after this long with no session activity; 0 = never
     UpdateMode = 'Notify'   # Auto = install new releases by itself, Notify = just say so, Off = never check
     LastUpdateCheck = ''
+    Wsl = $true             # also show Claude Code sessions running inside WSL distros
 }
 if (Test-Path $settingsPath) {
     try {
@@ -174,54 +180,235 @@ function Format-Span($ms) {
     else { '{0}h {1}m' -f [math]::Floor($secs / 3600), [math]::Floor(($secs % 3600) / 60) }
 }
 
-function Get-Sessions {
-    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    foreach ($f in @($sessionDir, $codexSessionDir) | ForEach-Object { Get-ChildItem $_ -Filter *.json -ErrorAction SilentlyContinue }) {
-        try { $j = Get-Content $f.FullName -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json } catch { continue }
-        if (-not $j.pid) { continue }
-        $proc = Get-Process -Id $j.pid -ErrorAction SilentlyContinue
-        if (-not $proc) { continue }
+$script:files    = @{}   # session file path -> @{ Stamp; Json }: parsed again only when the file changes
+$script:alive    = @{}   # "pid|procStart" -> @{ Alive; At }: each process is checked every $aliveSeconds
+$script:wslFiles = @()   # @{ Distro; Json } for live WSL sessions, from the last WSL poll
+$script:wslText  = @{}   # "distro/file" -> @{ Text; Json }, so unchanged WSL files aren't parsed again
+$script:wslJob   = $null
+$script:wslNext  = [datetime]::MinValue
+$script:wslError = $null
+
+# A session file's contents, parsed only when its size or write time has changed. A file caught
+# half-written keeps its last good contents instead of dropping the session for a tick.
+function Read-SessionFile($f) {
+    $stamp = "$($f.LastWriteTimeUtc.Ticks)|$($f.Length)"
+    $cached = $script:files[$f.FullName]
+    if ($cached -and $cached.Stamp -eq $stamp) { return $cached.Json }
+    try { $j = [IO.File]::ReadAllText($f.FullName, [Text.Encoding]::UTF8) | ConvertFrom-Json }
+    catch { if ($cached) { return $cached.Json } else { return $null } }
+    $script:files[$f.FullName] = @{ Stamp = $stamp; Json = $j }
+    $j
+}
+
+# Whether the process that owns a session file is still running. Looked up at most every
+# $aliveSeconds per process, so a closed session can linger that long before it disappears.
+function Test-SessionAlive($j, $key) {
+    $now = Get-Date
+    $cached = $script:alive[$key]
+    if ($cached -and ($now - $cached.At).TotalSeconds -lt $aliveSeconds) { return $cached.Alive }
+    $ok = $false
+    $proc = Get-Process -Id $j.pid -ErrorAction SilentlyContinue
+    if ($proc) {
+        $ok = $true
         # A crashed session can leave its file behind, and Windows may hand its PID to another
         # program later. procStart is the process start time (UTC FILETIME), so a mismatch means
         # the PID now belongs to someone else. If the start time can't be read (an elevated
         # process), trust the PID.
         if ($j.procStart) {
             $started = try { $proc.StartTime.ToFileTimeUtc() } catch { $null }
-            if ($null -ne $started -and "$started" -ne "$($j.procStart)") { continue }
-        }
-
-        # Claude Code writes busy / shell while working, waiting (with a waitingFor reason)
-        # when it is blocked on the user, and idle once the turn is over. CodexHook.ps1 uses the same words.
-        $state = switch ("$($j.status)") {
-            'busy'    { 'busy' }
-            'shell'   { 'busy' }
-            'waiting' { 'waiting' }
-            default   { 'done' }
-        }
-
-        $since = if ($j.statusUpdatedAt) { $j.statusUpdatedAt } else { $j.startedAt }
-        $mins  = [math]::Max(0, [math]::Floor(($now - $since) / 60000))
-        $age   = if ($mins -lt 1) { 'now' } elseif ($mins -lt 60) { "${mins}m" }
-                 elseif ($mins -lt 1440) { '{0}h' -f [math]::Floor($mins / 60) }
-                 else { '{0}d' -f [math]::Floor($mins / 1440) }
-
-        $folder = if ($j.cwd) { Split-Path $j.cwd -Leaf } else { '' }
-        [pscustomobject]@{
-            Id     = if ($j.sessionId) { "$($j.tool)$($j.sessionId)" } else { "$($j.pid)" }
-            Tool   = if ($j.tool -eq 'codex') { 'Codex' } else { 'Claude Code' }
-            State  = $state
-            Reason = $j.waitingFor
-            Name   = if ($j.name) { $j.name } else { $folder }
-            Folder = $folder
-            Age    = $age
-            Since  = $since
-            Unseen = $false    # finished since you last looked at it
-            Took   = $null     # how long the turn that just finished ran
-            # Desktop-app sessions can be opened with a deep link; terminal sessions cannot.
-            Url    = if ($j.hostSessionId -match '^local_[A-Za-z0-9-]+$') { "claude://claude.ai/epitaxy/$($j.hostSessionId)" } else { $null }
-            Pid    = [int]$j.pid
+            if ($null -ne $started -and "$started" -ne "$($j.procStart)") { $ok = $false }
         }
     }
+    $script:alive[$key] = @{ Alive = $ok; At = $now }
+    $ok
+}
+
+# One session from its status file. $distro is set for sessions running inside WSL.
+function ConvertTo-Session($j, $now, $distro) {
+    # Claude Code writes busy / shell while working, waiting (with a waitingFor reason)
+    # when it is blocked on the user, and idle once the turn is over. CodexHook.ps1 uses the same words.
+    $state = switch ("$($j.status)") {
+        'busy'    { 'busy' }
+        'shell'   { 'busy' }
+        'waiting' { 'waiting' }
+        default   { 'done' }
+    }
+
+    $since = if ($j.statusUpdatedAt) { $j.statusUpdatedAt } else { $j.startedAt }
+    $mins  = [math]::Max(0, [math]::Floor(($now - $since) / 60000))
+    $age   = if ($mins -lt 1) { 'now' } elseif ($mins -lt 60) { "${mins}m" }
+             elseif ($mins -lt 1440) { '{0}h' -f [math]::Floor($mins / 60) }
+             else { '{0}d' -f [math]::Floor($mins / 1440) }
+
+    # Split on either slash: WSL sessions have Linux paths.
+    $folder = if ($j.cwd) { @("$($j.cwd)".TrimEnd('\', '/') -split '[\\/]')[-1] } else { '' }
+    $id = if ($j.sessionId) { "$($j.tool)$($j.sessionId)" } else { "$($j.pid)" }
+    [pscustomobject]@{
+        Id     = if ($distro) { "wsl:${distro}:$id" } else { $id }
+        Tool   = if ($j.tool -eq 'codex') { 'Codex' } elseif ($distro) { "Claude Code in WSL ($distro)" } else { 'Claude Code' }
+        State  = $state
+        Reason = $j.waitingFor
+        Name   = if ($j.name) { $j.name } else { $folder }
+        Folder = $folder
+        Age    = $age
+        Since  = $since
+        Unseen = $false    # finished since you last looked at it
+        Took   = $null     # how long the turn that just finished ran
+        # Desktop-app sessions can be opened with a deep link; terminal sessions cannot.
+        Url    = if ($j.hostSessionId -match '^local_[A-Za-z0-9-]+$') { "claude://claude.ai/epitaxy/$($j.hostSessionId)" } else { $null }
+        Pid    = [int]$j.pid
+        Distro = $distro   # the WSL distro it runs in; its Pid is then a Linux one
+    }
+}
+
+function Get-Sessions {
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $seenFiles = @{}; $seenProcs = @{}
+    foreach ($f in @($sessionDir, $codexSessionDir) | ForEach-Object { Get-ChildItem $_ -Filter *.json -ErrorAction SilentlyContinue }) {
+        $seenFiles[$f.FullName] = $true
+        $j = Read-SessionFile $f
+        if (-not $j -or -not $j.pid) { continue }
+        $key = "$($j.pid)|$($j.procStart)"
+        $seenProcs[$key] = $true
+        if (-not (Test-SessionAlive $j $key)) { continue }
+        ConvertTo-Session $j $now
+    }
+    # Forget files that have been deleted and processes no file mentions any more.
+    foreach ($k in @($script:files.Keys)) { if (-not $seenFiles[$k]) { $script:files.Remove($k) } }
+    foreach ($k in @($script:alive.Keys)) { if (-not $seenProcs[$k]) { $script:alive.Remove($k) } }
+
+    if ($settings.Wsl) { foreach ($w in $script:wslFiles) { ConvertTo-Session $w.Json $now $w.Distro } }
+}
+
+# --- WSL: Claude Code inside a distro keeps its status files in the distro's own ~/.claude/sessions ---
+# Only distros that are already running are looked at: opening \\wsl$ paths or running a command in
+# a stopped distro would start it. Everything runs on a background runspace through wsl.exe, one
+# call per running distro every $wslSeconds, and that call also reports which sessions are still alive.
+
+# Distros that have been set up for this user, read from the registry so that machines without WSL
+# never run wsl.exe at all (Windows 11 ships a wsl.exe that only offers to install it).
+function Test-WslInstalled {
+    if (-not $wslExe) { return $false }
+    [bool](Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue)
+}
+
+$wslPoll = {
+    param($exe, $dirOverride)
+    $ErrorActionPreference = 'Stop'
+    function Invoke-Wsl($arguments) {
+        $si = New-Object Diagnostics.ProcessStartInfo $exe, $arguments
+        $si.UseShellExecute = $false
+        $si.CreateNoWindow = $true
+        $si.RedirectStandardOutput = $true
+        $si.RedirectStandardError = $true
+        $si.EnvironmentVariables['WSL_UTF8'] = '1'   # newer wsl.exe; older ones answer in UTF-16 regardless
+        $p = [Diagnostics.Process]::Start($si)
+        try {
+            $buffer = New-Object IO.MemoryStream
+            $copy = $p.StandardOutput.BaseStream.CopyToAsync($buffer)
+            [void]$p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(8000)) { try { $p.Kill() } catch {}; throw "wsl.exe $arguments took too long" }
+            [void]$copy.Wait(2000)
+            $bytes = $buffer.ToArray()
+            $text = if ([Array]::IndexOf($bytes, [byte]0) -ge 0) { [Text.Encoding]::Unicode.GetString($bytes) } else { [Text.Encoding]::UTF8.GetString($bytes) }
+            @{ Code = $p.ExitCode; Text = $text.TrimStart([char]0xFEFF) }
+        } finally { $p.Dispose() }
+    }
+
+    # Prints each session file whose process is alive and is Claude Code: a marker line with the file
+    # name, then the JSON on one line. The cmdline check catches a leftover file whose PID was reused.
+    $dir = if ($dirOverride) { "'" + ($dirOverride -replace "'", "'\''") + "'" } else { '"$HOME/.claude/sessions"' }
+    $sh = @"
+d=$dir
+[ -d "`$d" ] || exit 0
+for f in "`$d"/*.json; do
+  [ -f "`$f" ] || continue
+  pid=`$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "`$f" | head -n 1)
+  [ -n "`$pid" ] && [ -r "/proc/`$pid/cmdline" ] || continue
+  tr '\000' ' ' < "/proc/`$pid/cmdline" | grep -q claude || continue
+  printf '@@BOTBAR %s\n' "`${f##*/}"
+  tr -d '\r\n' < "`$f"; echo
+done
+"@ -replace "`r", ''
+    # Sent as base64 so no quoting or stdin encoding (Windows PowerShell adds a byte-order mark) gets in the way.
+    $encoded = [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes($sh))
+
+    $list = Invoke-Wsl '--list --running --quiet'
+    # "No running distributions" is reported with a non-zero exit code.
+    $distros = if ($list.Code -eq 0) {
+        @($list.Text -split "`r?`n" | ForEach-Object { $_.Trim() } |
+          Where-Object { $_ -and $_ -notmatch '^(docker-desktop|rancher-desktop)' })
+    } else { @() }
+
+    $records = New-Object Collections.ArrayList
+    $failed = New-Object Collections.ArrayList
+    foreach ($d in $distros) {
+        try {
+            # wsl.exe reads its own command line and keeps quotes around a distro name, so the name
+            # goes unquoted; WSL only allows letters, digits, '.', '-' and '_' in one anyway.
+            if ($d -notmatch '^[A-Za-z0-9._-]+$') { continue }
+            $r = Invoke-Wsl "-d $d -e sh -c `"echo $encoded | base64 -d | sh`""
+            if ($r.Code -ne 0) { throw "wsl.exe exited with code $($r.Code): $("$($r.Text)".Trim())" }
+            $lines = $r.Text -split "`n"
+            for ($i = 0; $i -lt $lines.Count - 1; $i++) {
+                if ($lines[$i] -like '@@BOTBAR *') {
+                    [void]$records.Add(@{ Distro = $d; File = $lines[$i].Substring(9).Trim(); Text = $lines[$i + 1].Trim() })
+                    $i++
+                }
+            }
+        } catch { [void]$failed.Add(@{ Distro = $d; Error = $_.Exception.Message }) }
+    }
+    @{ Records = @($records); Failed = @($failed) }
+}
+
+function Start-WslPoll {
+    if ($script:wslJob -or -not $settings.Wsl -or (Get-Date) -lt $script:wslNext) { return }
+    if (-not (Test-WslInstalled)) { $script:wslFiles = @(); $script:wslNext = (Get-Date).AddMinutes(1); return }
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript($wslPoll).AddArgument($wslExe).AddArgument($env:BOTBAR_WSL_SESSIONS)
+    $script:wslJob = @{ Ps = $ps; Handle = $ps.BeginInvoke() }
+}
+
+function Receive-WslPoll {
+    $j = $script:wslJob
+    if (-not $j -or -not $j.Handle.IsCompleted) { return }
+    $script:wslJob = $null
+    $script:wslNext = (Get-Date).AddSeconds($wslSeconds)
+    $result = $null
+    try { $result = @($j.Ps.EndInvoke($j.Handle))[0] }
+    catch {
+        $why = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+        # Logged once, not every few seconds while it keeps failing.
+        if ($why -ne $script:wslError) { Write-ErrorLog "WSL check failed: $why" }
+        $script:wslError = $why
+        return
+    } finally { $j.Ps.Dispose() }
+    if (-not $settings.Wsl) { $script:wslFiles = @(); return }
+
+    $problems = @($result.Failed | ForEach-Object { "$($_.Distro): $($_.Error)" }) -join '; '
+    if ($problems -and $problems -ne $script:wslError) { Write-ErrorLog "WSL check failed for $problems" }
+    $script:wslError = $problems
+
+    # A distro that didn't answer this time keeps the sessions it had.
+    $failedDistros = @($result.Failed | ForEach-Object { $_.Distro })
+    $files = @($script:wslFiles | Where-Object { $failedDistros -contains $_.Distro })
+    $seen = @{}
+    foreach ($r in $result.Records) {
+        $key = "$($r.Distro)/$($r.File)"
+        $seen[$key] = $true
+        $cached = $script:wslText[$key]
+        if ($cached -and $cached.Text -eq $r.Text) { $json = $cached.Json }
+        else {
+            $json = try { $r.Text | ConvertFrom-Json } catch { if ($cached) { $cached.Json } }
+            if (-not $json) { continue }
+            $script:wslText[$key] = @{ Text = $r.Text; Json = $json }
+        }
+        if ($json.pid) { $files += @{ Distro = $r.Distro; Json = $json } }
+    }
+    foreach ($k in @($script:wslText.Keys)) {
+        if (-not $seen[$k] -and $failedDistros -notcontains ($k -split '/', 2)[0]) { $script:wslText.Remove($k) }
+    }
+    $script:wslFiles = $files
 }
 
 # Colour for a session: finished-and-already-seen sessions are dimmed.
@@ -328,7 +515,9 @@ function New-Row($s, $status) {
         $seen = $script:info[$this.Tag.Id]
         if ($seen) { $seen.Unseen = $false }
         $script:lastSignature = $null
-        if ($this.Tag.Url) { Start-Process $this.Tag.Url } else { Show-Terminal $this.Tag.Pid }
+        if ($this.Tag.Url) { Start-Process $this.Tag.Url }
+        elseif ($this.Tag.Distro) { Start-TabFocus (Show-WslTerminal $this.Tag.Distro) }
+        else { [void](Show-Terminal $this.Tag.Pid); Start-TabFocus $this.Tag.Pid }
     })
     $item
 }
@@ -611,20 +800,155 @@ function New-UpdateRow {
 }
 
 # Brings a CLI session's terminal to the front: walks up from the claude process to the first
-# ancestor that owns a window (Windows Terminal, the console host, VS Code, ...). It can't pick
-# the right tab inside that window.
-function Show-Terminal($procId) {
-    $procs = @{}
-    foreach ($p in Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId -ErrorAction SilentlyContinue) { $procs[[int]$p.ProcessId] = $p }
+# ancestor that owns a window (Windows Terminal, the console host, VS Code, ...). Picking the
+# right Windows Terminal tab is Start-TabFocus's job.
+function Show-Terminal($procId, $procs) {
+    if (-not $procs) { $procs = Get-ProcessTable }
     $id = $procId
     for ($hop = 0; $hop -lt 8 -and $id -and $procs[$id]; $hop++) {
         $hwnd = try { (Get-Process -Id $id -ErrorAction Stop).MainWindowHandle } catch { [IntPtr]::Zero }
         if ($hwnd -ne [IntPtr]::Zero) {
             if ([BotBar.Native]::IsIconic($hwnd)) { [void][BotBar.Native]::ShowWindow($hwnd, 9) }   # SW_RESTORE
             [void][BotBar.Native]::SetForegroundWindow($hwnd)
-            return
+            return $true
         }
         $id = [int]$procs[$id].ParentProcessId
+    }
+    $false
+}
+
+# --- Windows Terminal tabs ---
+# Run in a separate, hidden PowerShell: it detaches from its own console and attaches to the
+# session's, which BotBar can't do to itself without losing its own console. It reads the console's
+# title (what Windows Terminal shows on the tab) and selects the one tab with that title through
+# UI Automation. If no tab or several tabs carry it, the console gets a unique title for a moment
+# so the tab can be told apart, and the old title goes back unless the program has set a newer one.
+# Exit codes: 0 tab selected, 2 Windows Terminal not running, 3 can't attach to the session's
+# console, 4 no matching tab (a classic console window, VS Code, a renamed tab, ...), 5 error.
+$tabHelper = @'
+param([int]$TargetPid)
+$ErrorActionPreference = 'Stop'
+try {
+    if (-not (Get-Process WindowsTerminal -ErrorAction SilentlyContinue)) { exit 2 }
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    Add-Type -Namespace BotBarTab -Name Native -MemberDefinition @"
+[DllImport("kernel32.dll")] public static extern bool FreeConsole();
+[DllImport("kernel32.dll")] public static extern bool AttachConsole(uint pid);
+[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern int GetConsoleTitleW(System.Text.StringBuilder title, int size);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool SetConsoleTitleW(string title);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder name, int max);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+"@
+    $N = [BotBarTab.Native]
+    $A = [Windows.Automation.AutomationElement]
+    $windows = New-Object Windows.Automation.PropertyCondition ($A::ClassNameProperty), 'CASCADIA_HOSTING_WINDOW_CLASS'
+    $tabItems = New-Object Windows.Automation.PropertyCondition ($A::ControlTypeProperty), ([Windows.Automation.ControlType]::TabItem)
+    function Get-Tabs {
+        foreach ($w in $A::RootElement.FindAll('Children', $windows)) {
+            foreach ($t in $w.FindAll('Descendants', $tabItems)) { [pscustomobject]@{ Window = $w; Tab = $t; Name = $t.Current.Name } }
+        }
+    }
+    # Spinner glyphs and other decoration at the start of a title come and go; compare what follows.
+    function Get-Plain([string]$s) { ($s -replace '^[^\p{L}\p{N}]+', '').Trim() }
+    function Get-Title { $sb = New-Object Text.StringBuilder 1024; [void]$N::GetConsoleTitleW($sb, $sb.Capacity); $sb.ToString() }
+    function Select-Tab($m) {
+        $m.Tab.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        $hwnd = [IntPtr]$m.Window.Current.NativeWindowHandle
+        if ($N::IsIconic($hwnd)) { [void]$N::ShowWindow($hwnd, 9) }
+        [void]$N::SetForegroundWindow($hwnd)
+    }
+
+    [void]$N::FreeConsole()
+    if (-not $N::AttachConsole([uint32]$TargetPid)) { exit 3 }
+    # A classic console window has no tabs. Terminals (Windows Terminal, VS Code) show a PseudoConsoleWindow.
+    $class = New-Object Text.StringBuilder 256
+    [void]$N::GetClassName($N::GetConsoleWindow(), $class, $class.Capacity)
+    if ($class.ToString() -eq 'ConsoleWindowClass') { exit 4 }
+    $title = Get-Title
+    $plain = Get-Plain $title
+    $hits = @(Get-Tabs | Where-Object { $plain -and (Get-Plain $_.Name) -eq $plain })
+    if ($hits.Count -eq 1) { Select-Tab $hits[0]; exit 0 }
+
+    $marker = 'BotBar-' + [guid]::NewGuid().ToString('N')
+    [void]$N::SetConsoleTitleW($marker)
+    try {
+        $deadline = (Get-Date).AddMilliseconds(1000)
+        while ((Get-Date) -lt $deadline) {
+            $hit = @(Get-Tabs | Where-Object Name -eq $marker)
+            if ($hit) { Select-Tab $hit[0]; exit 0 }
+            Start-Sleep -Milliseconds 60
+        }
+    } finally {
+        if ((Get-Title) -eq $marker) { [void]$N::SetConsoleTitleW($title) }
+    }
+    exit 4
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 5 }
+'@
+$script:tabFocus = @()   # helpers still looking for a tab
+
+# Selects the Windows Terminal tab holding this process's console, after the window has already been
+# brought up the usual way (which stays as it is when no tab matches). Runs in the background.
+function Start-TabFocus($procId) {
+    if (-not $procId -or -not (Get-Process WindowsTerminal -ErrorAction SilentlyContinue)) { return }
+    # An earlier helper still looking is left to finish (it gives back a title it changed): stopping
+    # it part way could leave the tab named BotBar-... It gives up within about two seconds.
+    $command = "& { $tabHelper } $([int]$procId)"
+    $si = New-Object Diagnostics.ProcessStartInfo "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command)))
+    $si.UseShellExecute = $false
+    $si.CreateNoWindow = $true
+    # Its output goes to pipes, so nothing it prints can end up in the session's terminal.
+    $si.RedirectStandardOutput = $true
+    $si.RedirectStandardError = $true
+    try {
+        $p = [Diagnostics.Process]::Start($si)
+        [void]$p.StandardOutput.ReadToEndAsync()
+        $p | Add-Member NoteProperty ErrorText $p.StandardError.ReadToEndAsync()
+        # BotBar just had the click, so it may hand the helper the right to raise the terminal window.
+        [void][BotBar.Native]::AllowSetForegroundWindow($p.Id)
+        $script:tabFocus = @($script:tabFocus) + $p
+    } catch { Write-ErrorLog "Couldn't look for the terminal tab: $($_.Exception.Message)" }
+}
+
+# Called every second: notes a helper that failed outright. Not finding a tab is normal.
+function Receive-TabFocus {
+    if (-not $script:tabFocus) { return }
+    $done = @($script:tabFocus | Where-Object HasExited)
+    $script:tabFocus = @($script:tabFocus | Where-Object { -not $_.HasExited })
+    foreach ($p in $done) {
+        if ($p.ExitCode -eq 5) { Write-ErrorLog "Couldn't select the terminal tab: $("$($p.ErrorText.Result)".Trim())" }
+        $p.Dispose()
+    }
+}
+
+function Get-ProcessTable {
+    $procs = @{}
+    foreach ($p in Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine, CreationDate -ErrorAction SilentlyContinue) { $procs[[int]$p.ProcessId] = $p }
+    $procs
+}
+
+# A WSL session's PID is a Linux one, so there's no Windows process to start from. Instead this
+# brings up the window of a wsl.exe (or a distro launcher such as ubuntu.exe) for that distro:
+# ones that name it come first, then plain "wsl" (which may be the default distro), newest first.
+# With several windows on the same distro it can't tell which one holds the session.
+function Show-WslTerminal($distro) {
+    $procs = Get-ProcessTable
+    $launcher = ($distro -replace '[^A-Za-z0-9]', '') + '.exe'
+    $named = '(^|\s)(-d|--distribution)\s+"?' + [regex]::Escape($distro) + '"?(\s|$)'
+    $candidates = foreach ($p in $procs.Values) {
+        # Skip BotBar's own wsl.exe calls; its window is the notch.
+        if ([int]$p.ParentProcessId -eq $PID) { continue }
+        $rank = if ($p.Name -eq $launcher) { 0 }
+                elseif ($p.Name -eq 'wsl.exe' -and "$($p.CommandLine)" -match $named) { 0 }
+                elseif ($p.Name -eq 'wsl.exe' -and "$($p.CommandLine)" -notmatch '(^|\s)(-d|--distribution)\s') { 1 }
+                else { continue }
+        [pscustomobject]@{ Id = [int]$p.ProcessId; Rank = $rank; Started = $p.CreationDate }
+    }
+    foreach ($c in @($candidates | Sort-Object Rank, @{ Expression = 'Started'; Descending = $true })) {
+        if (Show-Terminal $c.Id $procs) { return $c.Id }
     }
 }
 
@@ -965,7 +1289,7 @@ function Get-ReportLog {
         $lines += "  ${i}: $($b.Width)x$($b.Height) at $($b.X),$($b.Y)$(if ($s.Primary) { ' (primary)' })"
     }
     $codex = try { if (Test-CodexHooks) { 'on' } else { 'off' } } catch { 'unknown' }
-    $lines += "Position: $($settings.Position); updates: $($settings.UpdateMode); Codex tracking: $codex"
+    $lines += "Position: $($settings.Position); updates: $($settings.UpdateMode); Codex tracking: $codex; WSL tracking: $(if (-not (Test-WslInstalled)) { 'no WSL' } elseif ($settings.Wsl) { 'on' } else { 'off' })"
     $lines += '', '--- error log ---'
     $head = ($lines -join "`n") + "`n"
     $errors = ''
@@ -1355,6 +1679,7 @@ function Build-Menu {
             Update-Bar
         })
     }
+    if (Test-WslInstalled) { Add-Toggle 'Track WSL sessions' 'Wsl' }
     $updates = Add-MenuItem $menu 'Updates'
     [void](Add-MenuItem $updates 'Check for updates now' $false { Start-UpdateCheck -Asked })
     [void]$updates.Items.Add((New-Object Windows.Controls.Separator))
@@ -1415,7 +1740,7 @@ $window.Add_SourceInitialized({
 
 $timer = New-Object Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromSeconds(1)
-$timer.Add_Tick({ Update-Bar; Update-Look; Update-Updates; if (-not $menu.IsOpen) { $window.Topmost = $true } })
+$timer.Add_Tick({ Receive-TabFocus; Receive-WslPoll; Start-WslPoll; Update-Bar; Update-Look; Update-Updates; if (-not $menu.IsOpen) { $window.Topmost = $true } })
 $timer.Start()
 
 # Anything that would otherwise go unseen is written to the error log first.

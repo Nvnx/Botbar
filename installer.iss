@@ -1,5 +1,5 @@
 ; BotBar-Setup.exe, built by exe\build-exe.ps1 with Inno Setup 6:
-;   ISCC.exe /DAppVersion=1.1.0 installer.iss
+;   ISCC.exe /DAppVersion=1.2.0 installer.iss
 ; It installs BotBar for the current user only, so it never asks for admin
 ; rights. BotBar's own updater runs it with /VERYSILENT, and it starts BotBar
 ; again when it is done. Needs dist\BotBar.exe (the launcher) built first.

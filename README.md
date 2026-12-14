@@ -6,7 +6,7 @@ A small notch at the top of your screen that shows what every Claude Code sessio
 
 Running several Claude sessions at once usually means flipping between windows to find out which one is still working, which one finished, and which one is stuck on a permission prompt. BotBar puts all of them in one place and lets you know when something changes.
 
-It works with both the **Claude desktop app** and the **Claude Code CLI**, and can follow **Codex** sessions too (see [Codex](#codex)).
+It works with both the **Claude desktop app** and the **Claude Code CLI**, including Claude Code running inside **WSL** (see [WSL](#wsl)), and can follow **Codex** sessions too (see [Codex](#codex)).
 
 ## Getting started
 
@@ -51,7 +51,7 @@ With more than eight sessions, the dots switch to a count per colour so the notc
 **Click** a session to jump to it:
 
 - A desktop-app session opens in the Claude app.
-- A CLI session brings its terminal window to the front. If that window has several tabs, you'll still need to pick the right tab.
+- A CLI session brings its terminal window to the front. In Windows Terminal, BotBar also switches to the session's tab (and to the right window, if you have several) a moment later. It finds the tab by its title, so if you've renamed a tab, or the session is in a split pane that isn't focused, you'll still need to pick it yourself. Other terminals, such as VS Code's, only come to the front.
 
 **Alerts.** When a session finishes or needs you, the notch drops down for a few seconds and plays a short chime: three rising notes for "finished", a two-note doorbell for "needs you".
 
@@ -76,6 +76,7 @@ With more than eight sessions, the dots switch to a count per colour so the notc
 | Slide away when idle | After 5 or 10 quiet minutes, or never |
 | Play a sound on alerts | Turn the chimes on or off. **Preview sounds** plays them |
 | Track Codex sessions | Show Codex sessions as well (below). Only listed if Codex is installed |
+| Track WSL sessions | Show Claude Code sessions running inside WSL (below). On by default, and only listed if WSL is set up |
 | Updates | Check now, or choose whether BotBar installs updates itself, just tells you, or never checks (below) |
 | Report a bug | Send a bug report from BotBar itself, with an optional note and email (below) |
 | Mark all as seen | Dim every green dot at once |
@@ -121,9 +122,38 @@ Claude Code keeps a status file for every session, which is all BotBar needs. Co
 
 Clicking a Codex session brings its window to the front, either the Codex app or the terminal running the CLI. Untick **Track Codex sessions** to remove BotBar's hooks again.
 
+## WSL
+
+Claude Code running inside a WSL distro shows up too, with nothing to set up. Every few seconds BotBar asks each running distro (through `wsl.exe`) for the status files in its `~/.claude/sessions`. It only looks at distros that are already running, so it never starts one, and it skips Docker Desktop's and Rancher Desktop's own distros. Hover a row to see which distro a session is in.
+
+Clicking a WSL session brings up a terminal for that distro: one started with `wsl -d <distro>` (or the distro's own launcher, such as `ubuntu.exe`) first, then plain `wsl`. With several windows open on the same distro, BotBar can't tell which one holds the session. Untick **Track WSL sessions** to turn it off.
+
 ## Good to know
 
 - **Session names** come from Claude Code. Unnamed CLI sessions get a short generated name like `botbar-a4`. Sessions with no name show their project folder.
 - **One copy at a time.** Double-clicking `BotBar.vbs` while it's running does nothing.
 - **To quit**, right-click → **Exit BotBar**.
 - **To uninstall** the installed version, remove BotBar in **Settings > Apps**. That also removes its sign-in shortcut, its settings and, if you used **Track Codex sessions**, its Codex hooks. For the portable version or a copy run from source, untick **Start with Windows** (and **Track Codex sessions** if you use it), quit, then delete the folder.
+
+## Development
+
+**Tests** live in `tests` and run with Pester in Windows PowerShell, the same PowerShell BotBar runs in. They load BotBar's functions without opening the notch, so they're safe to run while BotBar is running:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\Invoke-Tests.ps1
+```
+
+They work with Pester 5 and with the Pester 3.4 that comes with Windows.
+
+**Trying a build locally:** `.\exe\build-exe.ps1` writes `BotBar-Setup.exe` and `BotBar-Portable.exe` to `dist` (the setup needs Inno Setup 6).
+
+### Releasing
+
+Releases are built on GitHub, and only when you ask for one by pushing a version tag. Ordinary pushes build and publish nothing.
+
+1. Bump `$version` near the top of `BotBar.ps1` (for example to `1.3.0`) and commit.
+2. Tag that commit with the same version and push the tag: `git tag v1.3.0`, then `git push origin v1.3.0`.
+
+The [release workflow](.github/workflows/release.yml) then checks that the tag matches `$version` and runs the tests. Only if they all pass does it build both exes and publish them as the release for that tag, with a `SHA256SUMS.txt`. If anything fails, nothing is published: fix it, then delete and push the tag again. Publishing a release offers the update to everyone running BotBar, so add `--draft` to the publish step if you'd rather check each build by hand first.
+
+The workflow also writes the [winget](winget/README.md) manifests for the release and keeps them on the workflow run. Submitting them to winget is a separate, manual step.
