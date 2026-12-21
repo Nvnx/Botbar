@@ -103,7 +103,7 @@ Automatic updates only work for copies installed with `BotBar-Setup.exe` and for
 
 Right-click the notch and choose **Report a bug**. A small window opens where you can say what happened and leave an email if you'd like a reply. Both are optional, so **Send report** works with nothing typed. No account is needed.
 
-The report goes to nvnx.dev and includes a short log:
+The report includes a short log:
 
 - BotBar's version, and whether it's the installed, portable or script version
 - Your Windows version, display scale and monitor layout
