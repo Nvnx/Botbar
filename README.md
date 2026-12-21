@@ -146,14 +146,3 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\Invoke-Tests.ps1
 They work with Pester 5 and with the Pester 3.4 that comes with Windows.
 
 **Trying a build locally:** `.\exe\build-exe.ps1` writes `BotBar-Setup.exe` and `BotBar-Portable.exe` to `dist` (the setup needs Inno Setup 6).
-
-### Releasing
-
-Releases are built on GitHub, and only when you ask for one by pushing a version tag. Ordinary pushes build and publish nothing.
-
-1. Bump `$version` near the top of `BotBar.ps1` (for example to `1.3.0`) and commit.
-2. Tag that commit with the same version and push the tag: `git tag v1.3.0`, then `git push origin v1.3.0`.
-
-The [release workflow](.github/workflows/release.yml) then checks that the tag matches `$version` and runs the tests. Only if they all pass does it build both exes and publish them as the release for that tag, with a `SHA256SUMS.txt`. If anything fails, nothing is published: fix it, then delete and push the tag again. Publishing a release offers the update to everyone running BotBar, so add `--draft` to the publish step if you'd rather check each build by hand first.
-
-The workflow also writes the [winget](winget/README.md) manifests for the release and keeps them on the workflow run. Submitting them to winget is a separate, manual step.
