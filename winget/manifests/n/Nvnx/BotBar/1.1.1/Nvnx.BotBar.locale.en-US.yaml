@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: Nvnx.BotBar
-PackageVersion: 1.2.0
+PackageVersion: 1.1.1
 PackageLocale: en-US
 Publisher: Nvnx
 PublisherUrl: https://github.com/Nvnx
@@ -21,6 +21,6 @@ Tags:
 - codex
 - notifications
 - productivity
-ReleaseNotesUrl: https://github.com/Nvnx/Botbar/releases/tag/v1.2.0
+ReleaseNotesUrl: https://github.com/Nvnx/Botbar/releases/tag/v1.1.1
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0
