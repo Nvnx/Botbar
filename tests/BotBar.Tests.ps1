@@ -3,8 +3,8 @@
 Describe 'Scripts' {
     BeforeAll { . (Join-Path $PSScriptRoot 'TestHelpers.ps1') }
 
-    It 'BotBar.ps1, CodexHook.ps1, build-exe.ps1 and New-WingetManifest.ps1 parse without errors' {
-        foreach ($f in 'BotBar.ps1', 'CodexHook.ps1', 'exe\build-exe.ps1', 'winget\New-WingetManifest.ps1') {
+    It 'BotBar.ps1, CodexHook.ps1, GeminiHook.ps1, build-exe.ps1 and New-WingetManifest.ps1 parse without errors' {
+        foreach ($f in 'BotBar.ps1', 'CodexHook.ps1', 'examples\GeminiHook.ps1', 'exe\build-exe.ps1', 'winget\New-WingetManifest.ps1') {
             $r = Get-ScriptAst (Join-Path $root $f)
             Assert-True (-not $r.Errors) "$f to parse, got: $($r.Errors | ForEach-Object { $_.Message })"
         }
@@ -93,6 +93,7 @@ Describe 'Session files and process checks' {
         . ([scriptblock]::Create((Get-BotBarCode -Function 'Read-SessionFile', 'Test-SessionAlive', 'ConvertTo-Session', 'Get-Sessions')))
         $sessionDir = New-TestFolder
         $codexSessionDir = New-TestFolder
+        $agentSessionDir = Join-Path $codexSessionDir 'none'   # tested in Agents.Tests.ps1
         $settings = @{ Wsl = $false }
         $aliveSeconds = 7
         Set-BotBarState files @{}; Set-BotBarState alive @{}; Set-BotBarState wslFiles @()
@@ -184,6 +185,7 @@ Describe 'WSL sessions' {
         . ([scriptblock]::Create((Get-BotBarCode -Function 'Read-SessionFile', 'Test-SessionAlive', 'ConvertTo-Session', 'Get-Sessions', 'Receive-WslPoll' -Variable 'wslPoll')))
         $sessionDir = New-TestFolder
         $codexSessionDir = $sessionDir
+        $agentSessionDir = $sessionDir
         $settings = @{ Wsl = $true }
         $wslSeconds = 3
         Set-BotBarState files @{}; Set-BotBarState alive @{}; Set-BotBarState wslFiles @(); Set-BotBarState wslText @{}

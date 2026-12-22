@@ -2,7 +2,7 @@
 .SYNOPSIS
     Writes the three winget manifest files for one BotBar release, laid out the way the
     winget-pkgs repository expects: <OutDir>\n\Nvnx\BotBar\<version>\. It only writes files;
-    submitting them to winget-pkgs is a separate, manual step (see winget\README.md).
+    submitting them to winget-pkgs is a separate, manual step.
 
 .PARAMETER Version
     The release version, without the v (1.2.0).

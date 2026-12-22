@@ -1,6 +1,7 @@
 # BotBar - a notch at the top of the screen showing the status of every Claude Code (and Codex) session.
 # Reads the per-session status files Claude Code keeps in ~/.claude/sessions (no hooks needed), plus
-# the ones CodexHook.ps1 writes for Codex once "Track Codex sessions" is ticked.
+# the ones CodexHook.ps1 writes for Codex once "Track Codex sessions" is ticked, plus any that other
+# agents' hooks put in ~/.botbar/sessions (the format is in docs/other-agents.md).
 # Hover to expand, click a session to open it (desktop app) or focus its terminal (CLI), drag to move, right-click for settings.
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
@@ -24,6 +25,48 @@ namespace BotBar {
         [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int pid);
         [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hWnd, int attr, ref int value, int size);
         [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out int pid);
+        [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out int value, int size);
+
+        public class WindowInfo {
+            public string Class;
+            public int Left, Top, Right, Bottom;
+            public bool Foreground, Topmost, Maximized, Overlay;
+        }
+
+        // Every window on show, front to back, leaving out those of one process (BotBar's own).
+        public static WindowInfo[] GetWindows(int exceptPid) {
+            var list = new System.Collections.Generic.List<WindowInfo>();
+            IntPtr front = GetForegroundWindow();
+            EnumWindows((h, l) => {
+                int pid, cloaked; RECT r;
+                if (!IsWindowVisible(h) || IsIconic(h)) return true;
+                GetWindowThreadProcessId(h, out pid);
+                if (pid == exceptPid) return true;
+                // Cloaked: on another virtual desktop, or a suspended Store app
+                if (DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
+                if (!GetWindowRect(h, out r)) return true;
+                int style = GetWindowLong(h, -16), ex = GetWindowLong(h, -20);
+                var name = new StringBuilder(64);
+                GetClassName(h, name, 64);
+                list.Add(new WindowInfo {
+                    Class = name.ToString(), Left = r.Left, Top = r.Top, Right = r.Right, Bottom = r.Bottom,
+                    Foreground = h == front,
+                    Topmost = (ex & 0x8) != 0,
+                    Maximized = IsZoomed(h) && (style & 0xC00000) == 0xC00000,   // with a title bar
+                    // Click-through, never activated, or a layered tool window: something drawn over
+                    // the screen, such as a game overlay, rather than an app
+                    Overlay = (ex & 0x20) != 0 || (ex & 0x8000000) != 0 || (ex & 0x80080) == 0x80080
+                });
+                return true;
+            }, IntPtr.Zero);
+            return list.ToArray();
+        }
     }
 
     public static class Synth {
@@ -69,11 +112,14 @@ $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'BotBar.SingleInstance', [ref]$createdNew)
 if (-not $createdNew) { exit }
 
-# BOTBAR_SESSIONS and BOTBAR_CODEX_SESSIONS point the bar at other folders, for testing with fake session files.
+# BOTBAR_SESSIONS, BOTBAR_CODEX_SESSIONS and BOTBAR_AGENT_SESSIONS point the bar at other folders, for
+# testing with fake session files.
 $sessionDir = if ($env:BOTBAR_SESSIONS) { $env:BOTBAR_SESSIONS } else { Join-Path $env:USERPROFILE '.claude\sessions' }
 # Codex keeps no status files of its own; CodexHook.ps1 writes them here once its hooks are installed.
 $codexHome       = Join-Path $env:USERPROFILE '.codex'
 $codexSessionDir = if ($env:BOTBAR_CODEX_SESSIONS) { $env:BOTBAR_CODEX_SESSIONS } else { Join-Path $codexHome 'botbar-sessions' }
+# Any other agent can show up by keeping status files here; docs/other-agents.md describes the format.
+$agentSessionDir = if ($env:BOTBAR_AGENT_SESSIONS) { $env:BOTBAR_AGENT_SESSIONS } else { Join-Path $env:USERPROFILE '.botbar\sessions' }
 $codexHooksFile  = Join-Path $codexHome 'hooks.json'
 $codexHookScript = Join-Path $codexHome 'botbar\codex-hook.ps1'
 # Sysnative reaches the real 64-bit wsl.exe should BotBar ever run in 32-bit PowerShell.
@@ -223,6 +269,29 @@ function Test-SessionAlive($j, $key) {
     $ok
 }
 
+# A status file from ~/.botbar/sessions, checked and tidied into the fields BotBar uses, or nothing if
+# it can't be shown. Anyone's hook can write these, so a wrong value must never break the notch.
+function ConvertFrom-AgentStatus($j, $file, $now) {
+    $procId = 0
+    if (-not [int]::TryParse("$($j.pid)", [ref]$procId) -or $procId -le 0) { return }
+    $text = @{}
+    foreach ($k in 'tool', 'sessionId', 'status', 'waitingFor', 'name', 'cwd', 'procStart') {
+        $t = ("$($j.$k)" -replace '[\s\x00-\x1F]+', ' ').Trim()
+        $text[$k] = if ($t) { $t.Substring(0, [math]::Min(260, $t.Length)) } else { $null }
+    }
+    if (-not $text.tool) { return }
+    # Without a usable time (missing, not milliseconds, or in the future) the file's own is used.
+    $changed = [long]0
+    if (-not [long]::TryParse("$($j.statusUpdatedAt)", [ref]$changed) -or $changed -lt 100000000000 -or $changed -gt $now + 60000) {
+        $changed = ([DateTimeOffset]$file.LastWriteTimeUtc).ToUnixTimeMilliseconds()
+    }
+    [pscustomobject]@{
+        tool = $text.tool; sessionId = $(if ($text.sessionId) { $text.sessionId } else { $file.BaseName })
+        pid = $procId; procStart = $text.procStart; cwd = $text.cwd; name = $text.name
+        status = $text.status; waitingFor = $text.waitingFor; statusUpdatedAt = $changed
+    }
+}
+
 # One session from its status file. $distro is set for sessions running inside WSL.
 function ConvertTo-Session($j, $now, $distro) {
     # Claude Code writes busy / shell while working, waiting (with a waitingFor reason)
@@ -245,7 +314,8 @@ function ConvertTo-Session($j, $now, $distro) {
     $id = if ($j.sessionId) { "$($j.tool)$($j.sessionId)" } else { "$($j.pid)" }
     [pscustomobject]@{
         Id     = if ($distro) { "wsl:${distro}:$id" } else { $id }
-        Tool   = if ($j.tool -eq 'codex') { 'Codex' } elseif ($distro) { "Claude Code in WSL ($distro)" } else { 'Claude Code' }
+        Tool   = if ($j.tool -eq 'codex') { 'Codex' } elseif ($distro) { "Claude Code in WSL ($distro)" }
+                 elseif ($j.tool) { "$($j.tool)" } else { 'Claude Code' }
         State  = $state
         Reason = $j.waitingFor
         Name   = if ($j.name) { $j.name } else { $folder }
@@ -264,14 +334,17 @@ function ConvertTo-Session($j, $now, $distro) {
 function Get-Sessions {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $seenFiles = @{}; $seenProcs = @{}
-    foreach ($f in @($sessionDir, $codexSessionDir) | ForEach-Object { Get-ChildItem $_ -Filter *.json -ErrorAction SilentlyContinue }) {
-        $seenFiles[$f.FullName] = $true
-        $j = Read-SessionFile $f
-        if (-not $j -or -not $j.pid) { continue }
-        $key = "$($j.pid)|$($j.procStart)"
-        $seenProcs[$key] = $true
-        if (-not (Test-SessionAlive $j $key)) { continue }
-        ConvertTo-Session $j $now
+    foreach ($dir in $sessionDir, $codexSessionDir, $agentSessionDir) {
+        foreach ($f in Get-ChildItem $dir -Filter *.json -ErrorAction SilentlyContinue) {
+            $seenFiles[$f.FullName] = $true
+            $j = Read-SessionFile $f
+            if ($j -and $dir -eq $agentSessionDir) { $j = ConvertFrom-AgentStatus $j $f $now }
+            if (-not $j -or -not $j.pid) { continue }
+            $key = "$($j.pid)|$($j.procStart)"
+            $seenProcs[$key] = $true
+            if (-not (Test-SessionAlive $j $key)) { continue }
+            ConvertTo-Session $j $now
+        }
     }
     # Forget files that have been deleted and processes no file mentions any more.
     foreach ($k in @($script:files.Keys)) { if (-not $seenFiles[$k]) { $script:files.Remove($k) } }
@@ -1095,6 +1168,19 @@ function Get-Screen {
     if ($match) { $match } else { [System.Windows.Forms.Screen]::PrimaryScreen }
 }
 
+# The entries of the Screen menu: the main screen, whichever that is, then each screen from left to
+# right. A chosen screen that is unplugged stays listed, and the notch goes back when it returns.
+function Get-ScreenChoices($screens, $saved) {
+    [pscustomobject]@{ Label = 'Main screen'; Device = ''; Checked = -not $saved; Connected = $true }
+    foreach ($s in @($screens | Sort-Object { $_.Bounds.X }, { $_.Bounds.Y })) {
+        $label = "Screen $($s.DeviceName -replace '^.*?(\d+)$', '$1'): $($s.Bounds.Width) x $($s.Bounds.Height)$(if ($s.Primary) { ' (main)' })"
+        [pscustomobject]@{ Label = $label; Device = $s.DeviceName; Checked = $s.DeviceName -eq $saved; Connected = $true }
+    }
+    if ($saved -and @($screens | ForEach-Object { $_.DeviceName }) -notcontains $saved) {
+        [pscustomobject]@{ Label = "Screen $($saved -replace '^.*?(\d+)$', '$1') (not connected)"; Device = $saved; Checked = $true; Connected = $false }
+    }
+}
+
 function Get-Scale {   # screen pixels per WPF unit
     $source = [Windows.PresentationSource]::FromVisual($window)
     if ($source) { $source.CompositionTarget.TransformToDevice.M11 } else { 1 }
@@ -1120,7 +1206,10 @@ function Set-Centre($centre, $left, $width) {
 function Set-Position {
     if ($script:dragging) { return }
     $scale = Get-Scale
-    $b = (Get-Screen).Bounds
+    $screen = Get-Screen
+    if (-not $screen) { return }
+    $script:placedOn = "$($screen.DeviceName) $($screen.Bounds)"
+    $b = $screen.Bounds
     $left = $b.X / $scale; $width = $b.Width / $scale; $edge = 48
     $window.Top = $b.Y / $scale
     switch ($settings.Position) {
@@ -1131,18 +1220,40 @@ function Set-Position {
     }
 }
 
-# True when the foreground window covers the notch's whole monitor (a game, a fullscreen video).
-# A maximised window does not count: it stops at the taskbar.
+# Called every second: puts the notch back in place when its screen is plugged in, unplugged, moved
+# or changes resolution.
+$script:placedOn = $null
+function Update-Screen {
+    $screen = Get-Screen
+    if ($screen -and "$($screen.DeviceName) $($screen.Bounds)" -ne $script:placedOn) { Set-Position }
+}
+
+# True when the app in front on the screen with these bounds is fullscreen: a game, a video, a
+# slideshow. It needn't have the focus, so clicking on another screen, or presenting with the notes
+# on one, changes nothing. $windows come front to back, as GetWindows gives them.
+function Test-ScreenCovered($windows, $bounds) {
+    foreach ($w in $windows) {
+        if ($w.Overlay -and -not $w.Foreground) { continue }
+        $covers = $w.Left -le $bounds.Left -and $w.Top -le $bounds.Top -and $w.Right -ge $bounds.Right -and $w.Bottom -ge $bounds.Bottom
+        if ($covers -and $w.Class -notin 'Progman', 'WorkerW') {
+            # Where there is no taskbar a maximised window covers the screen too, but its frame
+            # hangs over the edges; a fullscreen one fits exactly.
+            return -not ($w.Maximized -and $w.Top -lt $bounds.Top)
+        }
+        # The taskbar, a volume popup, a picture-in-picture video: above everything, but not the app in front
+        if ($w.Topmost) { continue }
+        # Anything else on this screen is the app in front (or the desktop). A maximised window on
+        # the next screen hangs over by a few pixels, which doesn't count.
+        $across = [math]::Min($w.Right, $bounds.Right) - [math]::Max($w.Left, $bounds.Left)
+        $down   = [math]::Min($w.Bottom, $bounds.Bottom) - [math]::Max($w.Top, $bounds.Top)
+        if ($across -gt 40 -and $down -gt 40) { return $false }
+    }
+    $false
+}
+
 function Test-Fullscreen {
-    $hwnd = [BotBar.Native]::GetForegroundWindow()
-    if ($hwnd -eq [IntPtr]::Zero) { return $false }
-    $class = New-Object System.Text.StringBuilder 64
-    [void][BotBar.Native]::GetClassName($hwnd, $class, 64)
-    if ("$class" -in 'Progman', 'WorkerW', 'Shell_TrayWnd') { return $false }   # the desktop itself
-    $r = New-Object BotBar.Native+RECT
-    if (-not [BotBar.Native]::GetWindowRect($hwnd, [ref]$r)) { return $false }
-    $b = (Get-Screen).Bounds
-    $r.Left -le $b.Left -and $r.Top -le $b.Top -and $r.Right -ge $b.Right -and $r.Bottom -ge $b.Bottom
+    $screen = Get-Screen
+    [bool]($screen -and (Test-ScreenCovered ([BotBar.Native]::GetWindows($PID)) $screen.Bounds))
 }
 
 # Tucking: the notch narrows and slides up off the top edge of the screen (and back down).
@@ -1634,6 +1745,15 @@ function Build-Menu {
         [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
     }
 
+    $choices = @(Get-ScreenChoices ([System.Windows.Forms.Screen]::AllScreens) $settings.Monitor)
+    if ($choices.Count -gt 2) {   # more than "Main screen" and the only screen there is
+        $screenMenu = Add-MenuItem $menu 'Screen'
+        foreach ($c in $choices) {
+            $item = Add-MenuItem $screenMenu $c.Label $c.Checked { $settings.Monitor = $this.Tag; Save-Settings; Set-Position; Update-Look }
+            $item.Tag = $c.Device
+            $item.IsEnabled = $c.Connected
+        }
+    }
     $snap = Add-MenuItem $menu 'Snap to'
     foreach ($p in 'Left', 'Center', 'Right') {
         $item = Add-MenuItem $snap $p ($settings.Position -eq $p) { $settings.Position = $this.Tag; Save-Settings; Set-Position }
@@ -1740,7 +1860,7 @@ $window.Add_SourceInitialized({
 
 $timer = New-Object Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromSeconds(1)
-$timer.Add_Tick({ Receive-TabFocus; Receive-WslPoll; Start-WslPoll; Update-Bar; Update-Look; Update-Updates; if (-not $menu.IsOpen) { $window.Topmost = $true } })
+$timer.Add_Tick({ Receive-TabFocus; Receive-WslPoll; Start-WslPoll; Update-Bar; Update-Screen; Update-Look; Update-Updates; if (-not $menu.IsOpen) { $window.Topmost = $true } })
 $timer.Start()
 
 # Anything that would otherwise go unseen is written to the error log first.

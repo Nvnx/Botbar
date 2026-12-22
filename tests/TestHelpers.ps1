@@ -60,3 +60,21 @@ function Write-SessionFile([string]$dir, [string]$id, [int]$procId, $procStart, 
     foreach ($k in $extra.Keys) { $j[$k] = $extra[$k] }
     [IO.File]::WriteAllText((Join-Path $dir "$id.json"), ($j | ConvertTo-Json -Compress))
 }
+
+# Runs a hook script in its own PowerShell, with the event as JSON on stdin and a fake profile folder.
+function Invoke-HookScript([string]$script, [string]$profileDir, [hashtable]$event) {
+    $si = New-Object Diagnostics.ProcessStartInfo "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe",
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script`""
+    $si.UseShellExecute = $false
+    $si.CreateNoWindow = $true
+    $si.RedirectStandardInput = $true
+    $si.RedirectStandardOutput = $true
+    $si.EnvironmentVariables['USERPROFILE'] = $profileDir
+    $p = [Diagnostics.Process]::Start($si)
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($event | ConvertTo-Json -Compress))
+    $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+    $p.StandardInput.BaseStream.Close()
+    $out = $p.StandardOutput.ReadToEnd()
+    [void]$p.WaitForExit(30000)
+    [pscustomobject]@{ Code = $p.ExitCode; Out = $out.Trim() }
+}

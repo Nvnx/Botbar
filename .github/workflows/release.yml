@@ -2,13 +2,12 @@
 # is pushed, never on ordinary pushes or pull requests, so nothing unfinished gets built or published.
 #
 # 1. test:    checks the tag matches $version in BotBar.ps1, then runs the Pester tests.
-# 2. release: only if every test passed, builds BotBar-Setup.exe and BotBar-Portable.exe, publishes
-#             them with their SHA-256 checksums as the GitHub release for the tag, and keeps the
+# 2. release: only if every test passed, builds BotBar-Setup.exe and BotBar-Portable.exe, uploads
+#             them with their SHA-256 checksums as a draft GitHub release for the tag, and keeps the
 #             winget manifests for that release as a download on the run (nothing is sent to winget).
 #
-# BotBar's update checker reads the latest release, so publishing a release here is what offers the
-# update to everyone. To check a build by hand first, add --draft to "gh release create" below and
-# publish the draft from the Releases page when you're happy with it.
+# BotBar's update checker reads the latest published release and never sees drafts, so nobody is
+# offered the update until you check the draft and publish it by hand from the Releases page.
 
 name: Release
 
@@ -93,6 +92,7 @@ jobs:
           name: winget-manifests-${{ github.ref_name }}
           path: winget-manifests
 
+      # Made as a draft: nobody is offered it until it is published by hand on the Releases page.
       # The asset names are the ones BotBar's update checker looks for. GitHub also publishes a
       # SHA-256 digest for each asset, which the updater checks before installing.
       - name: Publish the release
@@ -102,5 +102,5 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           gh release create $env:TAG dist\BotBar-Setup.exe dist\BotBar-Portable.exe dist\SHA256SUMS.txt `
-            --verify-tag --title "BotBar $($env:TAG -replace '^v')" --generate-notes
+            --verify-tag --draft --title "BotBar $($env:TAG -replace '^v')" --generate-notes
           if ($LASTEXITCODE -ne 0) { throw "Creating the release failed" }

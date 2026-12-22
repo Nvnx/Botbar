@@ -8,22 +8,7 @@ Describe 'CodexHook.ps1' {
         $hookScript = Join-Path $root 'CodexHook.ps1'
 
         # Runs the hook the way Codex does: the event as JSON on stdin, with a fake profile folder.
-        function Invoke-Hook([hashtable]$event) {
-            $si = New-Object Diagnostics.ProcessStartInfo "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe",
-                "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$hookScript`""
-            $si.UseShellExecute = $false
-            $si.CreateNoWindow = $true
-            $si.RedirectStandardInput = $true
-            $si.RedirectStandardOutput = $true
-            $si.EnvironmentVariables['USERPROFILE'] = $fakeHome
-            $p = [Diagnostics.Process]::Start($si)
-            $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($event | ConvertTo-Json -Compress))
-            $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-            $p.StandardInput.BaseStream.Close()
-            $out = $p.StandardOutput.ReadToEnd()
-            [void]$p.WaitForExit(30000)
-            [pscustomobject]@{ Code = $p.ExitCode; Out = $out.Trim() }
-        }
+        function Invoke-Hook([hashtable]$event) { Invoke-HookScript $hookScript $fakeHome $event }
         function Get-Status { Get-Content $statusFile -Raw -Encoding UTF8 | ConvertFrom-Json }
     }
     AfterAll { Remove-Item $fakeHome -Recurse -Force -ErrorAction SilentlyContinue }
