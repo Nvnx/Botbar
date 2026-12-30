@@ -1,4 +1,4 @@
-# BotBar - a notch at the top of the screen showing the status of every Claude Code (and Codex) session.
+# BotBar - a notch at the top (or a side or corner) of the screen showing the status of every Claude Code (and Codex) session.
 # Reads the per-session status files Claude Code keeps in ~/.claude/sessions (no hooks needed), plus
 # the ones CodexHook.ps1 writes for Codex once "Track Codex sessions" is ticked, plus any that other
 # agents' hooks put in ~/.botbar/sessions (the format is in docs/other-agents.md).
@@ -7,9 +7,14 @@
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media;
 namespace BotBar {
     public static class Native {
         [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
@@ -32,6 +37,20 @@ namespace BotBar {
         [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr hWnd);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out int pid);
         [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out int value, int size);
+
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hWnd, uint which);
+
+        // True when a taskbar is in front of this window.
+        public static bool UnderTaskbar(IntPtr hWnd) {
+            var name = new StringBuilder(64);
+            for (IntPtr h = GetWindow(hWnd, 3); h != IntPtr.Zero; h = GetWindow(h, 3)) {   // GW_HWNDPREV
+                if (!IsWindowVisible(h)) continue;
+                GetClassName(h, name, 64);
+                string c = name.ToString();
+                if (c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") return true;
+            }
+            return false;
+        }
 
         public class WindowInfo {
             public string Class;
@@ -102,8 +121,352 @@ namespace BotBar {
             return ms;
         }
     }
+
+    // A value drawn towards a target by a critically damped spring: it keeps its momentum when the
+    // target changes, and settles without bouncing. A higher rate is quicker.
+    public struct Spring {
+        public double X, V;
+        public void Set(double x) { X = x; V = 0; }
+        public void Step(double to, double rate, double dt) {
+            double d = X - to, k = (V + rate * d) * dt, e = Math.Exp(-rate * dt);
+            X = to + (d + k) * e;
+            V = (V - rate * k) * e;
+        }
+        // Drops any speed that would carry it past the target.
+        public void Tame(double to, double rate) {
+            double d = X - to;
+            if (d * (V + rate * d) < 0) V = -rate * d;
+        }
+    }
+
+    // The notch in a corner of the screen bends round it: half along the top (or bottom), half down the
+    // side. These three do that when Corner is TopLeft, TopRight, BottomLeft or BottomRight, and are
+    // an ordinary StackPanel, DockPanel and Border when it is empty.
+
+    // The dots. They read from left to right along the bend, the middle one of an odd number in the corner.
+    public class Bend : StackPanel {
+        string corner = "";
+        public string Corner { get { return corner; } set { corner = value; InvalidateMeasure(); } }
+        public double Column { get; private set; }   // how wide the part down the side is
+        public double Row { get; private set; }      // how high the part along the top or bottom is
+
+        // The dots of one half, from the corner outwards, or the one in the corner itself.
+        List<UIElement> Part(bool side) {
+            var part = new List<UIElement>();
+            int n = InternalChildren.Count, half = n / 2;
+            if (side == corner.EndsWith("Left")) for (int i = half - 1; i >= 0; i--) part.Add(InternalChildren[i]);
+            else for (int i = n - half; i < n; i++) part.Add(InternalChildren[i]);
+            return part;
+        }
+        // A single dot has nothing to bend: it gets a plain round corner.
+        public bool Bent { get { return InternalChildren.Count > 1; } }
+        // How far from the edge along the top or bottom the lists start: next to a single dot, not below it.
+        public double Beside { get { return Bent ? Row : 0; } }
+        // With no dot in the corner the two next to it move in, or they would sit further apart than the rest.
+        // The most when they are the only two, to keep that shape compact.
+        double Pull { get { return !Bent || Middle != null || Column > 16 || Row > 18 ? 0 : InternalChildren.Count == 2 ? 4 : 2; } }
+        UIElement Middle { get { int n = InternalChildren.Count; return n % 2 == 1 ? InternalChildren[n / 2] : null; } }
+
+        protected override Size MeasureOverride(Size room) {
+            if (corner == "") return base.MeasureOverride(room);
+            foreach (UIElement c in InternalChildren) c.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            double along = 0, down = 0;
+            Column = Row = 16;   // the space one dot takes
+            if (Middle != null) { Column = Math.Max(Column, Middle.DesiredSize.Width); Row = Math.Max(Row, Middle.DesiredSize.Height); }
+            foreach (var c in Part(true)) { Column = Math.Max(Column, c.DesiredSize.Width); down += c.DesiredSize.Height; }
+            foreach (var c in Part(false)) { Row = Math.Max(Row, c.DesiredSize.Height); along += c.DesiredSize.Width; }
+            return new Size(Column + along - Pull, Row + down - Pull);
+        }
+
+        protected override Size ArrangeOverride(Size size) {
+            if (corner == "") return base.ArrangeOverride(size);
+            double x = Column - Pull, y = Row - Pull;
+            if (Middle != null) Put(Middle, 0, 0, Column, Row, size);
+            foreach (var c in Part(false)) { Put(c, x, 0, c.DesiredSize.Width, Row, size); x += c.DesiredSize.Width; }
+            foreach (var c in Part(true)) { Put(c, 0, y, Column, c.DesiredSize.Height, size); y += c.DesiredSize.Height; }
+            return size;
+        }
+
+        // Measured from the corner, whichever one it is.
+        void Put(UIElement c, double x, double y, double w, double h, Size size) {
+            c.Arrange(new Rect(corner.EndsWith("Right") ? size.Width - x - w : x, corner.StartsWith("Bottom") ? size.Height - y - h : y, w, h));
+        }
+    }
+
+    // The dots and the lists. In a corner the lists open inside the bend, and take the place of the dots
+    // as Over goes from 0 to 1.
+    public class Body : DockPanel {
+        public static readonly DependencyProperty OverProperty = DependencyProperty.Register("Over", typeof(double), typeof(Body),
+            new FrameworkPropertyMetadata(0.0, FrameworkPropertyMetadataOptions.AffectsMeasure | FrameworkPropertyMetadataOptions.AffectsArrange));
+        public double Over { get { return (double)GetValue(OverProperty); } set { SetValue(OverProperty, value); } }
+        string corner = "";
+        public string Corner { get { return corner; } set { corner = value; InvalidateMeasure(); } }
+
+        protected override Size MeasureOverride(Size room) {
+            if (corner == "") return base.MeasureOverride(room);
+            var endless = new Size(double.PositiveInfinity, double.PositiveInfinity);
+            var bend = (Bend)InternalChildren[0]; var lists = InternalChildren[1];
+            bend.Measure(endless); lists.Measure(endless);
+            return new Size(Math.Max(bend.DesiredSize.Width, (1 - Over) * bend.Column + lists.DesiredSize.Width),
+                            Math.Max(bend.DesiredSize.Height, (1 - Over) * bend.Beside + lists.DesiredSize.Height));
+        }
+
+        protected override Size ArrangeOverride(Size size) {
+            var skin = Parent as Skin;
+            if (corner == "") { if (skin != null) skin.Cut(0, 0); return base.ArrangeOverride(size); }
+            bool right = corner.EndsWith("Right"), low = corner.StartsWith("Bottom");
+            var bend = (Bend)InternalChildren[0]; var lists = InternalChildren[1];
+            Size b = bend.DesiredSize, l = lists.DesiredSize;
+            bend.Arrange(new Rect(right ? size.Width - b.Width : 0, low ? size.Height - b.Height : 0, b.Width, b.Height));
+            double x = (1 - Over) * bend.Column, y = (1 - Over) * bend.Beside;
+            lists.Arrange(new Rect(right ? 0 : x, low ? 0 : y, Math.Max(0, size.Width - x), Math.Max(0, size.Height - y)));
+            if (skin != null && !bend.Bent) skin.Cut(0, 0);
+            else if (skin != null) {
+                // Both halves thicken with the lists until they fill the inside of the bend.
+                double end = right ? skin.Padding.Left : skin.Padding.Right, inner = Skin.Inner(right ? skin.Padding.Right : skin.Padding.Left);
+                skin.Cut(size.Width + end - Math.Max(bend.Column + inner, x + l.Width + Math.Min(l.Width, end)),
+                         size.Height + end - Math.Max(bend.Row + inner, y + l.Height + Math.Min(l.Height, end)));
+            }
+            return size;
+        }
+    }
+
+    // The black shape: a rounded box with a piece cut out of the corner facing the middle of the screen.
+    public class Skin : Border {
+        string corner = "";
+        public string Corner { get { return corner; } set { if (corner != value) { corner = value; InvalidateVisual(); } } }
+        public double CutX { get; private set; }
+        public double CutY { get; private set; }
+        public void Cut(double x, double y) {
+            x = Math.Max(0, x); y = Math.Max(0, y);
+            if (Math.Abs(x - CutX) < 0.01 && Math.Abs(y - CutY) < 0.01) return;
+            CutX = x; CutY = y; InvalidateVisual();
+        }
+
+        // Space on the inside of the bend, given the space at the edge of the screen: 3 for 5, and 1 for 2 when dimmed.
+        // Small, so that the dip in the bend is deep.
+        public static double Inner(double outer) { return Math.Round((2 * outer - 1) / 3); }
+
+        // True in the cut out piece, further than this from the shape.
+        public bool InCut(Point p, double slack) {
+            if (corner == "") return false;
+            double x = corner.EndsWith("Right") ? ActualWidth - p.X : p.X, y = corner.StartsWith("Bottom") ? ActualHeight - p.Y : p.Y;
+            return x > ActualWidth - CutX + slack && y > ActualHeight - CutY + slack;
+        }
+
+        protected override void OnRender(DrawingContext dc) {
+            if (corner == "" || CutX <= 0 || CutY <= 0) { base.OnRender(dc); return; }
+            bool right = corner.EndsWith("Right"), low = corner.StartsWith("Bottom");
+            double line = BorderBrush == null ? 0 : BorderThickness.Left;
+            double w = ActualWidth - line, h = ActualHeight - line, a = w - CutX, b = h - CutY;
+            if (a <= 0 || b <= 0) { base.OnRender(dc); return; }
+            // Worked out for the top left and mirrored for the others: the radius in the corner of the
+            // screen, at the end along the top, on the inside, and at the end down the side.
+            CornerRadius c = CornerRadius;
+            double[] q = { c.TopLeft, c.TopRight, c.BottomRight, c.BottomLeft };
+            int first = right ? (low ? 2 : 1) : (low ? 3 : 0);
+            double outer = q[first], top = q[first ^ 1], inside = q[first ^ 2], side = q[first ^ 3];
+            outer = Math.Min(outer, Math.Min(a, b) / 2); top = Math.Min(top, b / 2); side = Math.Min(side, a / 2);
+            double hollow = Math.Min(14, Math.Min(CutX, CutY) / 2);
+            // Each end curves over its whole thickness, even where it is too short for a round curve.
+            double thick1 = Math.Max(0, Math.Min(inside, b - top)), long1 = Math.Max(0, Math.Min(thick1, CutX - hollow));
+            double thick2 = Math.Max(0, Math.Min(inside, a - side)), long2 = Math.Max(0, Math.Min(thick2, CutY - hollow));
+            var bent = new StreamGeometry();
+            using (var g = bent.Open()) {
+                g.BeginFigure(new Point(outer, 0), true, true);
+                g.LineTo(new Point(w - top, 0), true, false); Arc(g, w, top, top, top, true);
+                g.LineTo(new Point(w, b - thick1), true, false); Arc(g, w - long1, b, long1, thick1, true);
+                g.LineTo(new Point(a + hollow, b), true, false); Arc(g, a, b + hollow, hollow, hollow, false);
+                g.LineTo(new Point(a, h - long2), true, false); Arc(g, a - thick2, h, thick2, long2, true);
+                g.LineTo(new Point(side, h), true, false); Arc(g, 0, h - side, side, side, true);
+                g.LineTo(new Point(0, outer), true, false); Arc(g, outer, 0, outer, outer, true);
+            }
+            Geometry shape = bent;
+            // Nearly filled in: the round corner of the whole box shows through.
+            if (CutX < inside || CutY < inside)
+                shape = new CombinedGeometry(GeometryCombineMode.Intersect, bent, new RectangleGeometry(new Rect(-w, -h, 2 * w, 2 * h), inside, inside));
+            dc.PushTransform(new MatrixTransform(right ? -1 : 1, 0, 0, low ? -1 : 1, right ? w + line / 2 : line / 2, low ? h + line / 2 : line / 2));
+            dc.DrawGeometry(Background, line > 0 ? new Pen(BorderBrush, line) : null, shape);
+            dc.Pop();
+        }
+
+        static void Arc(StreamGeometryContext g, double x, double y, double across, double down, bool outwards) {
+            if (across > 0 && down > 0) g.ArcTo(new Point(x, y), new Size(across, down), 0, false, outwards ? SweepDirection.Clockwise : SweepDirection.Counterclockwise, true, false);
+        }
+    }
+
+    // A pill in a small click-through window of its own, moved on every frame. It stands in for the
+    // notch while that is dragged, and a second one marks where it will land. Moving the notch's own
+    // window doesn't work for this: its contents and its position reach the screen separately, so
+    // changing both at once flickers. The window waits off-screen, already drawn, when not in use.
+    // Positions are the pill's centre in screen pixels; sizes are in WPF units.
+    public class Floater {
+        [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+        [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+        [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+        enum Stage { Parked, Drawing, Placed, Moving, Leaving }
+
+        readonly Window window; readonly Skin pill; readonly FrameworkElement face; readonly IntPtr hwnd;
+        Spring x, y, w, h, cutX, cutY, alpha, faceAlpha;
+        readonly Spring[] r = new Spring[4];
+        readonly double[] toR = new double[4];
+        double toX, toY, toW, toH, toCutX, toCutY, toAlpha, rate, scale = 1, grabX, grabY, landing;
+        bool follow, land, held;
+        POINT cursor, seen;
+        Stage stage; int frames; TimeSpan last;
+
+        public Floater Behind;              // comes to the front just behind this one
+
+        public event EventHandler Lifted;   // on screen: what it stands in for can be hidden
+        public event EventHandler Moved;    // the cursor moved while the mouse button is held
+        public event EventHandler Dropped;  // the mouse button came up
+        public event EventHandler Landed;   // in place: what it stands in for can be shown
+
+        public Floater(Window window, Skin pill, FrameworkElement face) {
+            this.window = window; this.pill = pill; this.face = face;
+            hwnd = new WindowInteropHelper(window).EnsureHandle();
+            // WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE
+            Native.SetWindowLong(hwnd, -20, Native.GetWindowLong(hwnd, -20) | 0x20 | 0x80 | 0x8000000);
+            window.Show();
+            Park();
+        }
+
+        public bool Active { get { return stage != Stage.Parked; } }
+        public double X { get { return x.X; } }
+        public double Y { get { return y.X; } }
+
+        // Appear at once, in this place and shape.
+        public void Lift(double cx, double cy, double width, double height, CornerRadius radius, string corner, Point cut, double startAlpha, double dpi) {
+            scale = dpi;
+            x.Set(cx); y.Set(cy); w.Set(width); h.Set(height); alpha.Set(startAlpha); faceAlpha.Set(0);
+            Shape(width, height, radius, corner, cut);
+            cutX.Set(toCutX); cutY.Set(toCutY);
+            for (int i = 0; i < 4; i++) r[i].Set(toR[i]);
+            Aim(cx, cy, 30);
+            toAlpha = 1; land = held = false;
+            // Room for the pill either way round
+            window.Width = window.Height = 2 * Math.Ceiling(Math.Max(300, Math.Max(width, height) + 8) / 2);
+            if (stage == Stage.Parked) CompositionTarget.Rendering += Frame;
+            stage = Stage.Drawing; frames = 0; last = TimeSpan.Zero;
+            Draw();
+        }
+
+        // Watch the cursor and the mouse button until it is let go. Asking on every frame is steadier
+        // than mouse events, which wait behind the drawing and stop if the window loses the mouse.
+        public void Hold() { held = true; seen.X = int.MinValue; }
+
+        public int CursorX { get { return cursor.X; } }
+        public int CursorY { get { return cursor.Y; } }
+
+        static bool ButtonDown() {
+            return (GetAsyncKeyState(GetSystemMetrics(23) != 0 ? 2 : 1) & 0x8000) != 0;   // SM_SWAPBUTTON
+        }
+
+        // The size and corners to change into, and in a corner of the screen the piece to cut out.
+        public void Shape(double width, double height, CornerRadius radius, string corner, Point cut) {
+            // Bending round another corner starts again from a whole box.
+            if (corner != "" && corner != pill.Corner) { pill.Corner = corner; cutX.Set(0); cutY.Set(0); }
+            toCutX = cut.X; toCutY = cut.Y;
+            toW = width; toH = height;
+            toR[0] = radius.TopLeft; toR[1] = radius.TopRight; toR[2] = radius.BottomRight; toR[3] = radius.BottomLeft;
+        }
+
+        // Fades the dots in again, for when they have been laid out the other way.
+        public void Refresh() { faceAlpha.Set(0); }
+
+        // Stay under the cursor, held at this point of the pill (fractions of its size from the centre).
+        public void Follow(double fromX, double fromY, double quickness) { follow = true; grabX = fromX; grabY = fromY; rate = quickness; }
+
+        public void Aim(double cx, double cy, double quickness) { follow = false; toX = cx; toY = cy; rate = quickness; }
+
+        // Go here, then hand back.
+        public void Land(double cx, double cy, double quickness) {
+            Aim(cx, cy, quickness);
+            x.Tame(cx, quickness); y.Tame(cy, quickness);
+            land = true; landing = 0;
+        }
+
+        public void Fade() { toAlpha = 0; }
+
+        // Fade in here, or slide over from where it is already showing.
+        public void Glide(double cx, double cy, double width, double height, CornerRadius radius, string corner, Point cut, double dpi) {
+            if (stage == Stage.Parked) { Lift(cx, cy, width, height, radius, corner, cut, 0, dpi); return; }
+            Shape(width, height, radius, corner, cut); Aim(cx, cy, 30); toAlpha = 1;
+        }
+
+        public void Park() {
+            if (stage != Stage.Parked) CompositionTarget.Rendering -= Frame;
+            stage = Stage.Parked;
+            Native.SetWindowPos(hwnd, IntPtr.Zero, -32000, -32000, 0, 0, 0x15);   // NOSIZE | NOZORDER | NOACTIVATE
+        }
+
+        void Draw() {
+            pill.Cut(cutX.X < 0.2 ? 0 : cutX.X, cutY.X < 0.2 ? 0 : cutY.X);
+            pill.Width = Math.Max(0, w.X); pill.Height = Math.Max(0, h.X);
+            pill.CornerRadius = new CornerRadius(Math.Max(0, r[0].X), Math.Max(0, r[1].X), Math.Max(0, r[2].X), Math.Max(0, r[3].X));
+            pill.Opacity = Math.Max(0, Math.Min(1, alpha.X));
+            if (face != null) face.Opacity = Math.Max(0, Math.Min(1, faceAlpha.X));
+        }
+
+        void Place(bool toFront) {
+            int left = (int)Math.Round(x.X - window.Width * scale / 2), top = (int)Math.Round(y.X - window.Height * scale / 2);
+            // NOSIZE | NOACTIVATE, and NOZORDER unless it has to come above the notch and the taskbar (HWND_TOPMOST)
+            Native.SetWindowPos(hwnd, !toFront ? IntPtr.Zero : Behind != null ? Behind.hwnd : new IntPtr(-1), left, top, 0, 0, toFront ? 0x11u : 0x15u);
+        }
+
+        void Frame(object sender, EventArgs e) {
+            TimeSpan now = ((RenderingEventArgs)e).RenderingTime;
+            if (now == last) return;   // raised more than once for the same frame
+            double dt = last == TimeSpan.Zero ? 1 / 60.0 : Math.Min(0.05, (now - last).TotalSeconds);
+            last = now;
+            frames++;
+            if (held) {
+                GetCursorPos(out cursor);
+                if (!ButtonDown()) { held = false; if (Dropped != null) Dropped(this, EventArgs.Empty); }
+            }
+            // A window's contents show a frame or two after they change, hence the short waits.
+            if (stage == Stage.Drawing) {
+                if (frames >= 2) { stage = Stage.Placed; frames = 0; Place(true); }
+                return;
+            }
+            if (stage == Stage.Placed) {
+                if (frames < 3) return;
+                stage = Stage.Moving;
+                if (Lifted != null) Lifted(this, EventArgs.Empty);
+            }
+            if (stage == Stage.Leaving) { if (frames >= 4) Park(); return; }
+
+            if (held && (cursor.X != seen.X || cursor.Y != seen.Y)) {
+                seen = cursor;
+                if (Moved != null) Moved(this, EventArgs.Empty);
+            }
+            if (follow) { toX = cursor.X - grabX * toW * scale; toY = cursor.Y - grabY * toH * scale; }
+            x.Step(toX, rate, dt); y.Step(toY, rate, dt);
+            w.Step(toW, 26, dt); h.Step(toH, 26, dt);
+            cutX.Step(toCutX, 26, dt); cutY.Step(toCutY, 26, dt);
+            for (int i = 0; i < 4; i++) r[i].Step(toR[i], 26, dt);
+            alpha.Step(toAlpha, 24, dt); faceAlpha.Step(1, 22, dt);
+
+            if (land) {
+                landing += dt;
+                bool there = Math.Abs(x.X - toX) < 0.6 && Math.Abs(y.X - toY) < 0.6 && Math.Abs(w.X - toW) < 0.4 && Math.Abs(h.X - toH) < 0.4 &&
+                             Math.Abs(cutX.X - toCutX) < 0.4 && Math.Abs(cutY.X - toCutY) < 0.4;
+                if (there || landing > 0.9) {
+                    x.Set(toX); y.Set(toY); w.Set(toW); h.Set(toH); cutX.Set(toCutX); cutY.Set(toCutY); faceAlpha.Set(1);
+                    for (int i = 0; i < 4; i++) r[i].Set(toR[i]);
+                    Draw(); Place(false);
+                    land = false; stage = Stage.Leaving; frames = 0;
+                    if (Landed != null) Landed(this, EventArgs.Empty);
+                    return;
+                }
+            }
+            Draw(); Place(false);
+            if (toAlpha == 0 && alpha.X < 0.01) Park();
+        }
+    }
 }
-'@
+'@ -ReferencedAssemblies PresentationFramework, PresentationCore, WindowsBase, System.Xaml
 
 # The release version. build-exe.ps1 stamps it on the exe; tag GitHub releases to match (v1.1.1).
 $version = '1.1.1'
@@ -131,6 +494,7 @@ $colors = @{ waiting = '#FFB020'; busy = '#4DA3FF'; done = '#3DDC84'; seen = '#5
 $alertSeconds = 6
 $maxDots = 8          # above this many sessions the notch shows counts instead of one dot each
 $windowWidth = 520
+$windowHeight = 900   # less on a screen shorter than this
 
 # Finished: three rising notes. Needs you: a two-note doorbell.
 $players = @{
@@ -144,6 +508,8 @@ $settingsPath = Join-Path $PSScriptRoot 'BotBar.settings.json'
 $startupLink  = Join-Path ([Environment]::GetFolderPath('Startup')) 'BotBar.lnk'
 $settings = @{
     Monitor = ''; Position = 'Center'; Offset = 0.5; Locked = $false
+    Snap = $false           # dragging can also put the notch on a side or in a corner
+    Edge = 'Top'            # where it is: Top, Left, Right, TopLeft, TopRight, BottomLeft or BottomRight
     ShowDone = $true; Sound = $true; FadeIdle = $true; HideFullscreen = $true; TwoLine = $true
     HideAfterMinutes = 5    # slide away after this long with no session activity; 0 = never
     UpdateMode = 'Notify'   # Auto = install new releases by itself, Notify = just say so, Off = never check
@@ -172,47 +538,60 @@ function Write-ErrorLog([string]$text) {
 }
 
 # The window is a fixed, fully transparent strip; only the pill inside it is drawn and clickable.
-# The two star columns either side of the pill decide where it sits and which way it grows.
+# The star columns either side of the pill decide where it sits and which way it grows; on a side edge
+# of the screen the rows above and below it do the same. Set-Edge turns the layout for each edge.
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:bar="clr-namespace:BotBar;assembly=BOTBAR"
         Title="BotBar" WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ShowActivated="False" ResizeMode="NoResize"
         Width="520" Height="900" Top="0" FontFamily="Segoe UI" FontSize="12">
-  <Grid VerticalAlignment="Top">
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Name="PadTop" Height="0"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Name="PadBottom" Height="*"/>
+    </Grid.RowDefinitions>
     <Grid.ColumnDefinitions>
       <ColumnDefinition Name="PadLeft" Width="*"/>
       <ColumnDefinition Width="Auto"/>
       <ColumnDefinition Name="PadRight" Width="*"/>
     </Grid.ColumnDefinitions>
-    <Border Name="Slot" Grid.Column="1" VerticalAlignment="Top">
-      <Border Name="Pill" Background="#F2000000" CornerRadius="0,0,24,24" Padding="18,5,18,7">
-        <Border.ContextMenu>
+    <Border Name="Slot" Grid.Row="1" Grid.Column="1" VerticalAlignment="Top">
+      <bar:Skin x:Name="Pill" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Background="#F2000000" CornerRadius="0,0,24,24" Padding="18,5,18,7">
+        <bar:Skin.ContextMenu>
           <ContextMenu Name="Menu"/>
-        </Border.ContextMenu>
-        <StackPanel>
-          <StackPanel Name="Summary" Orientation="Horizontal" HorizontalAlignment="Center"/>
-          <Border ClipToBounds="True" Width="0" Height="0" Margin="-8,0,-8,0">
-            <Canvas Width="0" Height="0" HorizontalAlignment="Center" VerticalAlignment="Top">
-              <StackPanel Name="Alerts" Margin="0,6,0,0"/>
-            </Canvas>
-          </Border>
-          <Border ClipToBounds="True" Width="0" Height="0" Margin="-8,0,-8,0">
-            <Canvas Width="0" Height="0" HorizontalAlignment="Center" VerticalAlignment="Top">
-              <StackPanel Name="Details" Margin="0,8,0,2"/>
-            </Canvas>
-          </Border>
-        </StackPanel>
-      </Border>
+        </bar:Skin.ContextMenu>
+        <bar:Body x:Name="Body">
+          <bar:Bend x:Name="Summary" Background="Transparent" DockPanel.Dock="Top" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          <StackPanel Name="Lists">
+            <Border ClipToBounds="True" Width="0" Height="0" HorizontalAlignment="Left">
+              <Canvas Width="0" Height="0" HorizontalAlignment="Center" VerticalAlignment="Top">
+                <StackPanel Name="Alerts" Margin="4,4,4,0"/>
+              </Canvas>
+            </Border>
+            <Border ClipToBounds="True" Width="0" Height="0" HorizontalAlignment="Left">
+              <Canvas Width="0" Height="0" HorizontalAlignment="Center" VerticalAlignment="Top">
+                <StackPanel Name="Details" Margin="4,4,4,0"/>
+              </Canvas>
+            </Border>
+          </StackPanel>
+        </bar:Body>
+      </bar:Skin>
     </Border>
   </Grid>
 </Window>
-'@
+'@.Replace('assembly=BOTBAR', "assembly=$([BotBar.Skin].Assembly.GetName().Name)")
 $window  = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
 $padLeft  = $window.FindName('PadLeft')
 $padRight = $window.FindName('PadRight')
+$padTop    = $window.FindName('PadTop')
+$padBottom = $window.FindName('PadBottom')
+$lists   = $window.FindName('Lists')
 $slot    = $window.FindName('Slot')
 $pill    = $window.FindName('Pill')
 $summary = $window.FindName('Summary')
+$body    = $window.FindName('Body')
 $alertsPanel = $window.FindName('Alerts')
 $details = $window.FindName('Details')
 $detailsBox = $details.Parent.Parent
@@ -538,7 +917,7 @@ function New-Row($s, $status) {
     [Windows.Controls.DockPanel]::SetDock($dot, 'Left')
 
     if ($settings.TwoLine) {
-        $row.Width = 340
+        $row.MaxWidth = 340   # as wide as the longest row needs, up to this
         $dot.VerticalAlignment = 'Top'
         $dot.Margin = '0,5,0,0'
         [void]$row.Children.Add($dot)
@@ -560,7 +939,7 @@ function New-Row($s, $status) {
         [void]$text.Children.Add($sub)
         [void]$row.Children.Add($text)
     } else {
-        $row.Width = 420
+        $row.MaxWidth = 420
         $right = New-Text $status $colors[$tone] '12,0,0,0'
         [Windows.Controls.DockPanel]::SetDock($right, 'Right')
         [void]$row.Children.Add($right)
@@ -576,10 +955,9 @@ function New-Row($s, $status) {
 
     $item = New-Object Windows.Controls.Border
     $item.Child = $row
-    $item.Padding = '8,4,8,4'
+    $item.Padding = '8,3,8,3'
     $item.CornerRadius = 10
     $item.Background = [Windows.Media.Brushes]::Transparent
-    $item.ToolTip = "$($s.Name)  ($($s.Folder), $($s.Tool))"
     $item.Tag = $s
     $item.Cursor = [Windows.Input.Cursors]::Hand
     $item.Add_MouseEnter({ $this.Background = $brushes.ConvertFromString('#2A2A2A') })
@@ -861,8 +1239,8 @@ function New-UpdateRow {
              else { "BotBar $($script:update.Version) is available $([char]0xB7) click to download" }
     $item = New-Object Windows.Controls.Border
     $item.Child = New-Text $label $colors.busy '0'
-    $item.Padding = '8,4,8,4'
-    $item.Margin = '0,4,0,0'
+    $item.Padding = '8,3,8,3'
+    $item.Margin = '0,2,0,0'
     $item.CornerRadius = 10
     $item.Background = [Windows.Media.Brushes]::Transparent
     $item.Cursor = [Windows.Input.Cursors]::Hand
@@ -1039,10 +1417,24 @@ function Move-To($target, $property, $to, $ms) {
     $target.BeginAnimation($property, $a)
 }
 
+# In a corner the open list takes the place of the dots, which only repeat the ones on its rows. An
+# alert on its own leaves them. At once without a time.
+function Set-Over($over, $ms = 0) {
+    $to = [double][bool]$over
+    if ($ms) {
+        Move-To $body ([BotBar.Body]::OverProperty) $to $ms
+        Move-To $summary ([Windows.UIElement]::OpacityProperty) (1 - $to) $(if ($over) { 160 } else { $ms })
+    } else {
+        $body.BeginAnimation([BotBar.Body]::OverProperty, $null); $body.Over = $to
+        $summary.BeginAnimation([Windows.UIElement]::OpacityProperty, $null); $summary.Opacity = 1 - $to
+    }
+}
+
 # Each panel sits at full size inside a clipped box. Opening grows the box to fit while the
 # content fades in, so the notch widens smoothly and the text never stretches or reflows.
 # -Refit resizes an already-open box after its rows changed.
 function Set-Open($panel, $open, [switch]$Refit) {
+    if ($script:dragging) { return }   # Complete-Landing opens what should be open
     $box = $panel.Parent.Parent
     $open = [bool]$open
     $changed = [bool]$box.Tag -ne $open
@@ -1052,11 +1444,17 @@ function Set-Open($panel, $open, [switch]$Refit) {
     if ($open) {
         $panel.Measure((New-Object Windows.Size ([double]::PositiveInfinity), ([double]::PositiveInfinity)))
         $w = $panel.DesiredSize.Width; $h = $panel.DesiredSize.Height
-        [Windows.Controls.Canvas]::SetLeft($panel, -$w / 2)
+        # The content keeps still at the edge the notch is on while the box opens away from it.
+        $canvas = $panel.Parent
+        $canvas.HorizontalAlignment = if ($script:edge -like '*Left') { 'Left' } elseif ($script:edge -like '*Right') { 'Right' } else { 'Center' }
+        $canvas.VerticalAlignment = if ($script:edge -like 'Bottom*') { 'Bottom' } elseif ($script:edge -in 'Left', 'Right') { 'Center' } else { 'Top' }
+        [Windows.Controls.Canvas]::SetLeft($panel, $(switch ("$($canvas.HorizontalAlignment)") { 'Left' { 0 } 'Right' { -$w } default { -$w / 2 } }))
+        [Windows.Controls.Canvas]::SetTop($panel, $(switch ("$($canvas.VerticalAlignment)") { 'Top' { 0 } 'Bottom' { -$h } default { -$h / 2 } }))
     }
     $ms = if ($open) { 420 } else { 300 }
     Move-To $box ([Windows.FrameworkElement]::WidthProperty) $w $ms
     Move-To $box ([Windows.FrameworkElement]::HeightProperty) $h $ms
+    if ($changed -and $panel -eq $details) { Set-Over ($open -and $summary.Corner) $ms }
     if ($changed) { Move-To $panel ([Windows.UIElement]::OpacityProperty) ([int]$open) $(if ($open) { 380 } else { 160 }) }
 }
 $alertsPanel.Opacity = 0
@@ -1133,7 +1531,7 @@ function Update-Bar {
     if (-not $sessions) {
         [void]$summary.Children.Add((New-Dot 'none'))
         $text = if ($settings.ShowDone) { 'No sessions' } else { 'Nothing in progress' }
-        [void]$details.Children.Add((New-Text $text '#888888' '8,0,8,6'))
+        [void]$details.Children.Add((New-Text $text '#888888' '8,3,8,3'))
     } elseif ($sessions.Count -le $maxDots) {
         # One dot per session, in the same order as the list.
         foreach ($s in $sessions) {
@@ -1147,12 +1545,14 @@ function Update-Bar {
             if (-not $count) { continue }
             $chip = New-Object Windows.Controls.StackPanel
             $chip.Orientation = 'Horizontal'
-            $chip.Margin = '6,0,6,0'
+            $chip.Margin = Get-ChipMargin
             [void]$chip.Children.Add((New-Dot $state))
             [void]$chip.Children.Add((New-Text $count '#FFFFFF' '6,0,0,0'))
             [void]$summary.Children.Add($chip)
         }
     }
+
+    Update-Padding
 
     foreach ($s in $sessions) { [void]$details.Children.Add((New-Row $s (Get-Status $s))) }
     if ($script:update) { [void]$details.Children.Add((New-UpdateRow)) }
@@ -1162,23 +1562,13 @@ function Update-Bar {
 }
 
 # --- Placement ---
+# The edge of the screen the notch is on. While dragging it can differ from the saved one.
+$script:edge = 'Top'
+
 function Get-Screen {
     $all = [System.Windows.Forms.Screen]::AllScreens
     $match = $all | Where-Object DeviceName -eq $settings.Monitor | Select-Object -First 1
     if ($match) { $match } else { [System.Windows.Forms.Screen]::PrimaryScreen }
-}
-
-# The entries of the Screen menu: the main screen, whichever that is, then each screen from left to
-# right. A chosen screen that is unplugged stays listed, and the notch goes back when it returns.
-function Get-ScreenChoices($screens, $saved) {
-    [pscustomobject]@{ Label = 'Main screen'; Device = ''; Checked = -not $saved; Connected = $true }
-    foreach ($s in @($screens | Sort-Object { $_.Bounds.X }, { $_.Bounds.Y })) {
-        $label = "Screen $($s.DeviceName -replace '^.*?(\d+)$', '$1'): $($s.Bounds.Width) x $($s.Bounds.Height)$(if ($s.Primary) { ' (main)' })"
-        [pscustomobject]@{ Label = $label; Device = $s.DeviceName; Checked = $s.DeviceName -eq $saved; Connected = $true }
-    }
-    if ($saved -and @($screens | ForEach-Object { $_.DeviceName }) -notcontains $saved) {
-        [pscustomobject]@{ Label = "Screen $($saved -replace '^.*?(\d+)$', '$1') (not connected)"; Device = $saved; Checked = $true; Connected = $false }
-    }
 }
 
 function Get-Scale {   # screen pixels per WPF unit
@@ -1186,38 +1576,208 @@ function Get-Scale {   # screen pixels per WPF unit
     if ($source) { $source.CompositionTarget.TransformToDevice.M11 } else { 1 }
 }
 
-# Put the window at $winLeft with the pill anchored $anchor units from the window's left edge.
-# Anchor in the middle = grows evenly both ways; at an edge = grows away from that edge.
-function Set-Anchor($winLeft, $anchor) {
-    $anchor = [math]::Max(0, [math]::Min($windowWidth, $anchor))
-    $window.Left = $winLeft
-    $padLeft.Width  = New-Object Windows.GridLength $anchor, ([Windows.GridUnitType]::Star)
-    $padRight.Width = New-Object Windows.GridLength ($windowWidth - $anchor), ([Windows.GridUnitType]::Star)
+# The corner of the screen the notch bends round, or nothing when it is along the top or a side.
+function Get-Corner($edge) { if ($edge -match '^(Top|Bottom)(Left|Right)$') { $edge } else { '' } }
+
+# The space past the dots at the ends of the notch: snug around a few, a little more with every dot
+# after that. Round a corner even a few need enough length for the dip between the halves.
+function Get-End {
+    $least = if (-not $summary.Corner -or -not $summary.Bent) { 7 } else { @{ 2 = 14; 3 = 15 }[$summary.Children.Count] }
+    if (-not $least) { $least = 12 }
+    [math]::Max($least, [math]::Min(13, $summary.Children.Count + 5))
 }
 
-# Centre the pill on $centre, keeping the whole window on the monitor that spans $left..$left+$width.
-function Set-Centre($centre, $left, $width) {
-    $winLeft = [math]::Max($left, [math]::Min($left + $width - $windowWidth, $centre - $windowWidth / 2))
-    Set-Anchor $winLeft ($centre - $winLeft)
+# The space between the dots and the edge of the screen. Round a corner a few dots sit closer to it,
+# which makes the halves thinner and the dip between them deeper.
+function Get-Outer {
+    $dots = $summary.Children.Count
+    if ($summary.Corner -and $summary.Bent -and $summary.Children[0] -is [Windows.Shapes.Ellipse]) { [math]::Max(2, [math]::Min(5, $dots - 1)) } else { 5 }
 }
 
-# Position is Left / Center / Right, or Custom with Offset = where the notch's centre sits
-# across the monitor (0 to 1).
-function Set-Position {
-    if ($script:dragging) { return }
+# Space between the notch's border and its dots. On the sides it is the top layout turned a quarter,
+# and in a corner the ends of the notch are to the right (or left) and below (or above).
+function Get-PillPadding($edge, $faded) {
+    $along, $outer, $inner = if ($faded) { ((Get-End) - 4), 2, 3 } else { (Get-End), (Get-Outer), 7 }
+    switch ($edge) {
+        'Left'        { New-Object Windows.Thickness $outer, $along, $inner, $along }
+        'Right'       { New-Object Windows.Thickness $inner, $along, $outer, $along }
+        'TopLeft'     { New-Object Windows.Thickness $outer, $outer, $along, $along }
+        'TopRight'    { New-Object Windows.Thickness $along, $outer, $outer, $along }
+        'BottomLeft'  { New-Object Windows.Thickness $outer, $along, $along, $outer }
+        'BottomRight' { New-Object Windows.Thickness $along, $along, $outer, $outer }
+        default       { New-Object Windows.Thickness $along, $outer, $along, $inner }
+    }
+}
+
+# Only the corners away from the edges of the screen are round. The curve goes round the last dot.
+function Get-PillRadius($edge) {
+    $end = 8 + (Get-End)
+    switch ($edge) {
+        'Left'        { New-Object Windows.CornerRadius 0, $end, $end, 0 }
+        'Right'       { New-Object Windows.CornerRadius $end, 0, 0, $end }
+        'TopLeft'     { New-Object Windows.CornerRadius 0, 0, $end, 0 }
+        'TopRight'    { New-Object Windows.CornerRadius 0, 0, 0, $end }
+        'BottomLeft'  { New-Object Windows.CornerRadius 0, $end, 0, 0 }
+        'BottomRight' { New-Object Windows.CornerRadius $end, 0, 0, 0 }
+        default       { New-Object Windows.CornerRadius 0, 0, $end, $end }
+    }
+}
+
+function Get-ChipMargin { if (Get-Corner $script:edge) { '4,1,4,1' } elseif ($script:edge -in 'Left', 'Right') { '0,4,0,4' } else { '6,0,6,0' } }
+
+# Lays the notch out for one edge or corner. On the sides the dots run down the edge and the lists
+# open beside them. In a corner they bend round it and the lists open inside the bend, upwards at the
+# bottom.
+function Set-Edge($edge) {
+    if ($edge -notin 'Left', 'Right', 'TopLeft', 'TopRight', 'BottomLeft', 'BottomRight') { $edge = 'Top' }
+    if ($edge -eq $script:edge) { return }
+    $script:edge = $edge
+    $side = $edge -in 'Left', 'Right'
+    $low = $edge -like 'Bottom*'
+    $corner = Get-Corner $edge
+    $summary.Corner = $corner; $body.Corner = $corner; $pill.Corner = $corner
+    [Windows.Controls.DockPanel]::SetDock($summary, $(if ($side) { $edge } else { 'Top' }))
+    $summary.Orientation = if ($side) { 'Vertical' } else { 'Horizontal' }
+    foreach ($c in $summary.Children) { if ($c -is [Windows.Controls.StackPanel]) { $c.Margin = Get-ChipMargin } }
+    $lists.HorizontalAlignment = if (-not $corner) { 'Stretch' } elseif ($corner -like '*Left') { 'Left' } else { 'Right' }
+    $lists.VerticalAlignment = if ($side) { 'Center' } elseif (-not $corner) { 'Stretch' } elseif ($low) { 'Bottom' } else { 'Top' }
+    Update-Padding
+    $across = if ($edge -like '*Left') { 0 } elseif ($edge -like '*Right') { 1 } else { 0.5 }
+    $down = if ($side) { 0.5 } elseif ($low) { 1 } else { 0 }
+    $pill.RenderTransformOrigin = New-Object Windows.Point $across, $down
+    # Animations hold on to the old edge's values until they are cleared.
+    foreach ($p in 'X', 'Y') {
+        $slide.BeginAnimation([Windows.Media.TranslateTransform]::"${p}Property", $null)
+        $squeeze.BeginAnimation([Windows.Media.ScaleTransform]::"Scale${p}Property", $null)
+    }
+    $script:tucked = $false
+    Set-Over ($detailsBox.Tag -and $corner)
+    Set-Open $alertsPanel $alertsPanel.Parent.Parent.Tag -Refit
+    Set-Open $details $detailsBox.Tag -Refit
+}
+
+# Fits the notch around the number of dots it has now.
+function Update-Padding {
+    $end = Get-End
+    # The lists reach right to the ends; the space around their rows is part of them.
+    $lists.Margin = switch ($script:edge) {
+        'TopLeft'     { "0,0,-$end,-$end" }
+        'TopRight'    { "-$end,0,0,-$end" }
+        'BottomLeft'  { "0,-$end,-$end,0" }
+        'BottomRight' { "-$end,-$end,0,0" }
+        'Top'         { "-$end,0,-$end,0" }
+        default       { "0,-$end,0,-$end" }
+    }
+    # An even border round the rows, counting what the notch already has around the dots.
+    $gap = 8; $dots = 4
+    $rest = $gap - $(if ($summary.Corner) { Get-Outer } else { 7 })
+    $around = switch ($script:edge) {
+        'Left'        { "$dots,$gap,$rest,$gap" }
+        'Right'       { "$rest,$gap,$dots,$gap" }
+        'TopLeft'     { "$rest,$rest,$gap,$gap" }
+        'TopRight'    { "$gap,$rest,$rest,$gap" }
+        'BottomLeft'  { "$rest,$gap,$gap,$rest" }
+        'BottomRight' { "$gap,$gap,$rest,$rest" }
+        default       { "$gap,$dots,$gap,$rest" }
+    }
+    $alertsPanel.Margin = $around; $details.Margin = $around
+    $pill.CornerRadius = Get-PillRadius $script:edge
+    $pill.BeginAnimation([Windows.Controls.Border]::PaddingProperty, $null)
+    $pill.Padding = Get-PillPadding $script:edge $script:faded
+}
+
+# The size of the closed notch as it is laid out now, in WPF units.
+function Get-PillSize {
+    $window.UpdateLayout()
+    $pad = Get-PillPadding $script:edge $false
+    New-Object Windows.Size ($summary.DesiredSize.Width + $pad.Left + $pad.Right), ($summary.DesiredSize.Height + $pad.Top + $pad.Bottom)
+}
+
+# The piece to cut out of a closed notch of this size, so that it bends round its corner.
+function Get-PillCut($size) {
+    if (-not $summary.Corner -or -not $summary.Bent) { return New-Object Windows.Point 0, 0 }
+    $outer = Get-Outer
+    $around = $outer + [BotBar.Skin]::Inner($outer)
+    New-Object Windows.Point ($size.Width - $summary.Column - $around), ($size.Height - $summary.Row - $around)
+}
+
+# Where a notch goes when dragged here: its edge, and how far along that its centre sits (0 to 1).
+# $cursor picks the edge and $centre, the middle of the notch, the place on it. With snapping off
+# that is always the top. $current has a small head start, so it doesn't flicker between two edges.
+# (The limits here are decimals because [math]::Min(1, 0.7) picks the whole-number version: 1.)
+function Get-DragMount($cursor, $centre, $bounds, $area, $scale, $snap, $current) {
+    $across = [math]::Max(0.0, [math]::Min(1.0, ($centre.X - $bounds.X) / $bounds.Width))
+    if (-not $snap) { return @{ Edge = 'Top'; Offset = [math]::Round($across, 4) } }
+    $left  = $cursor.X - $bounds.X
+    $right = $bounds.X + $bounds.Width - $cursor.X
+    $top   = $cursor.Y - $bounds.Y
+    $below = $bounds.Y + $bounds.Height - $cursor.Y
+    $side  = if ($left -le $right) { 'Left' } else { 'Right' }
+    $near  = [math]::Min($left, $right)
+    foreach ($end in @(@('Top', $top), @('Bottom', $below))) {
+        $reach = $scale * $(if ($current -eq "$($end[0])$side") { 130 } else { 100 })
+        if ($near -lt $reach -and $end[1] -lt $reach) { return @{ Edge = "$($end[0])$side"; Offset = 0.5 } }
+    }
+    $lead = 40 * $scale
+    $edge = if ($near - $(if ($current -eq $side) { $lead } else { 0 }) -lt $top - $(if ($current -eq 'Top') { $lead } else { 0 })) { $side } else { 'Top' }
+    if ($edge -eq 'Top') { $at = $across; $length = $bounds.Width }
+    else { $at = [math]::Max(0.0, [math]::Min(1.0, ($centre.Y - $area.Y) / $area.Height)); $length = $area.Height }
+    if ([math]::Abs($at - 0.5) * $length -lt 24 * $scale) { $at = 0.5 }   # drawn to the middle
+    @{ Edge = $edge; Offset = [math]::Round($at, 4) }
+}
+
+# The centre, in screen pixels, of a closed notch of this size in that place. The sides keep to
+# the work area, which leaves the taskbar clear; the corners are the real ones, over the taskbar.
+function Get-MountCentre($edge, $offset, $size, $bounds, $area, $scale) {
+    $w = $size.Width * $scale; $h = $size.Height * $scale
+    $minX = $bounds.X + $w / 2; $maxX = $bounds.X + $bounds.Width - $w / 2
+    $minY = $area.Y + $h / 2;   $maxY = $area.Y + $area.Height - $h / 2
+    $x = if ($edge -like '*Left') { $minX } elseif ($edge -like '*Right') { $maxX }
+         else { [math]::Max($minX, [math]::Min($maxX, $bounds.X + $bounds.Width * $offset)) }
+    $y = if ($edge -like 'Top*') { $bounds.Y + $h / 2 } elseif ($edge -like 'Bottom*') { $bounds.Y + $bounds.Height - $h / 2 }
+         else { [math]::Max($minY, [math]::Min($maxY, $area.Y + $area.Height * $offset)) }
+    New-Object Windows.Point $x, $y
+}
+
+# Places something of this size centred on $centre in a window of length $span kept between $from and
+# $from+$room. Gives the window's start and the anchor: how the space left over is shared out, 0 to
+# $span. In the middle the notch grows evenly both ways; at an end it grows away from that end.
+function Get-Anchor($centre, $size, $span, $from, $room) {
+    $start = [math]::Max([double]$from, [math]::Min([double]($from + $room - $span), $centre - $span / 2))
+    $anchor = if ($size -ge $span) { $span / 2 } else { ($centre - $start - $size / 2) / (1 - $size / $span) }
+    @{ Start = $start; Anchor = [math]::Max(0.0, [math]::Min([double]$span, $anchor)) }
+}
+
+function New-Star($share) { New-Object Windows.GridLength $share, ([Windows.GridUnitType]::Star) }
+
+# Put the notch where the settings say. Position is Center, or Custom with Offset. Left and Right,
+# 48 units in from the ends of the top, come from older versions.
+function Set-Position([switch]$Landing) {
+    if ($script:dragging -and -not $Landing) { return }
     $scale = Get-Scale
     $screen = Get-Screen
     if (-not $screen) { return }
-    $script:placedOn = "$($screen.DeviceName) $($screen.Bounds)"
-    $b = $screen.Bounds
-    $left = $b.X / $scale; $width = $b.Width / $scale; $edge = 48
-    $window.Top = $b.Y / $scale
-    switch ($settings.Position) {
-        'Left'   { Set-Anchor ($left + $edge) 0 }
-        'Right'  { Set-Anchor ($left + $width - $edge - $windowWidth) $windowWidth }
-        'Custom' { Set-Centre ($left + $width * $settings.Offset) $left $width }
-        default  { Set-Centre ($left + $width / 2) $left $width }
+    $script:placedOn = "$($screen.DeviceName) $($screen.Bounds) $($screen.WorkingArea)"
+    $b = $screen.Bounds; $area = $screen.WorkingArea
+    Set-Edge $(if ($settings.Snap) { $settings.Edge } else { 'Top' })
+    $size = Get-PillSize
+    $offset = if ($settings.Position -eq 'Custom') { $settings.Offset } else { 0.5 }
+    $spot = Get-MountCentre $script:edge $offset $size $b $area $scale
+    if ($script:edge -eq 'Top') {
+        if ($settings.Position -eq 'Left') { $spot.X = $b.X + (48 + $size.Width / 2) * $scale }
+        if ($settings.Position -eq 'Right') { $spot.X = $b.X + $b.Width - (48 + $size.Width / 2) * $scale }
     }
+    $tall = if ($script:edge -in 'Left', 'Right') { $area } else { $b }
+    $height = [math]::Min([double]$windowHeight, $tall.Height / $scale)
+    $h = Get-Anchor ($spot.X / $scale) $size.Width $windowWidth ($b.X / $scale) ($b.Width / $scale)
+    $v = Get-Anchor ($spot.Y / $scale) $size.Height $height ($tall.Y / $scale) ($tall.Height / $scale)
+    $window.Height = $height
+    $window.Left = $h.Start
+    $window.Top = $v.Start
+    $padLeft.Width = New-Star $h.Anchor
+    $padRight.Width = New-Star ($windowWidth - $h.Anchor)
+    $padTop.Height = New-Star $v.Anchor
+    $padBottom.Height = New-Star ($height - $v.Anchor)
 }
 
 # Called every second: puts the notch back in place when its screen is plugged in, unplugged, moved
@@ -1225,7 +1785,7 @@ function Set-Position {
 $script:placedOn = $null
 function Update-Screen {
     $screen = Get-Screen
-    if ($screen -and "$($screen.DeviceName) $($screen.Bounds)" -ne $script:placedOn) { Set-Position }
+    if ($screen -and "$($screen.DeviceName) $($screen.Bounds) $($screen.WorkingArea)" -ne $script:placedOn) { Set-Position }
 }
 
 # True when the app in front on the screen with these bounds is fullscreen: a game, a video, a
@@ -1256,13 +1816,14 @@ function Test-Fullscreen {
     [bool]($screen -and (Test-ScreenCovered ([BotBar.Native]::GetWindows($PID)) $screen.Bounds))
 }
 
-# Tucking: the notch narrows and slides up off the top edge of the screen (and back down).
+# Tucking: the notch narrows and slides off its edge of the screen (and back). From a corner it slides
+# out diagonally, as it is.
 $squeeze = New-Object Windows.Media.ScaleTransform
 $slide   = New-Object Windows.Media.TranslateTransform
 $tuck    = New-Object Windows.Media.TransformGroup
 $tuck.Children.Add($squeeze); $tuck.Children.Add($slide)
 $pill.RenderTransform = $tuck
-$pill.RenderTransformOrigin = '0.5,0'
+$pill.RenderTransformOrigin = '0.5,0'   # Set-Edge changes it
 $script:tucked = $false
 function Set-Tucked($away) {
     if ($script:tucked -eq $away) { return }
@@ -1270,11 +1831,38 @@ function Set-Tucked($away) {
     $time = [TimeSpan]::FromMilliseconds($(if ($away) { 450 } else { 220 }))
     $ease = New-Object Windows.Media.Animation.CubicEase
     $ease.EasingMode = if ($away) { 'EaseIn' } else { 'EaseOut' }
-    $y = New-Object Windows.Media.Animation.DoubleAnimation ($(if ($away) { -($pill.ActualHeight + 4) } else { 0 })), $time
-    $x = New-Object Windows.Media.Animation.DoubleAnimation ($(if ($away) { 0.3 } else { 1 })), $time
-    $y.EasingFunction = $ease; $x.EasingFunction = $ease
-    $slide.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, $y)
-    $squeeze.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, $x)
+    $corner = Get-Corner $script:edge
+    $offX = $pill.ActualWidth - $pill.CutX + 4
+    $offY = $pill.ActualHeight - $pill.CutY + 4
+    if ($script:edge -like '*Left') { $offX = -$offX }
+    if ($script:edge -like 'Top*') { $offY = -$offY }
+    $moves = @()
+    if ($corner -or $script:edge -in 'Left', 'Right') { $moves += , @($slide, [Windows.Media.TranslateTransform]::XProperty, $offX, 0) }
+    if ($corner -or $script:edge -eq 'Top') { $moves += , @($slide, [Windows.Media.TranslateTransform]::YProperty, $offY, 0) }
+    if (-not $corner) {
+        $narrow = if ($script:edge -eq 'Top') { [Windows.Media.ScaleTransform]::ScaleXProperty } else { [Windows.Media.ScaleTransform]::ScaleYProperty }
+        $moves += , @($squeeze, $narrow, 0.3, 1)
+    }
+    foreach ($m in $moves) {
+        $a = New-Object Windows.Media.Animation.DoubleAnimation ([double]$(if ($away) { $m[2] } else { $m[3] })), $time
+        $a.EasingFunction = $ease
+        $m[0].BeginAnimation($m[1], $a)
+    }
+}
+
+# Back to the top of the topmost windows. (Setting Topmost again is a no-op in WPF.)
+function Set-OnTop {
+    $hwnd = (New-Object Windows.Interop.WindowInteropHelper $window).Handle
+    # HWND_TOPMOST; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+    [void][BotBar.Native]::SetWindowPos($hwnd, [IntPtr]::new(-1), 0, 0, 0, 0, 0x13)
+}
+
+# In a bottom corner the notch lies over the taskbar, which is topmost too and comes to the front
+# when it is used.
+function Update-OverTaskbar {
+    if ($script:edge -notlike 'Bottom*' -or $script:hidden -or $menu.IsOpen -or $script:dragging) { return }
+    $hwnd = (New-Object Windows.Interop.WindowInteropHelper $window).Handle
+    if ([BotBar.Native]::UnderTaskbar($hwnd)) { Set-OnTop }
 }
 
 # Hidden under fullscreen apps; small and dim while nothing is in progress, waiting or unseen;
@@ -1284,22 +1872,16 @@ $script:faded = $false
 function Update-Look {
     $fullscreen = -not $menu.IsOpen -and (Test-Fullscreen)
     $script:hidden = $settings.HideFullscreen -and $fullscreen
-    $window.Opacity = if ($script:hidden) { 0 } else { 1 }
-    # A fullscreen app that takes the foreground can end up above us even though we are topmost
-    # (setting Topmost again is a no-op in WPF), so push back to the top of the topmost band.
-    if ($fullscreen -and -not $script:hidden) {
-        $hwnd = (New-Object Windows.Interop.WindowInteropHelper $window).Handle
-        # HWND_TOPMOST; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
-        [void][BotBar.Native]::SetWindowPos($hwnd, [IntPtr]::new(-1), 0, 0, 0, 0, 0x13)
-    }
+    if (-not $script:dragging) { $window.Opacity = if ($script:hidden) { 0 } else { 1 } }
+    # A fullscreen app that takes the foreground can end up above us even though we are topmost.
+    if ($fullscreen -and -not $script:hidden) { Set-OnTop }
     $resting = $script:active -eq 0 -and $script:unseen -eq 0 -and -not $script:alerts -and
                -not $detailsBox.Tag -and -not $menu.IsOpen -and -not $script:dragging
     $faded = [bool]($settings.FadeIdle -and $resting)
     if ($faded -ne $script:faded) {
         $script:faded = $faded
         Move-To $pill ([Windows.UIElement]::OpacityProperty) $(if ($faded) { 0.45 } else { 1 }) 300
-        $to = if ($faded) { New-Object Windows.Thickness 10, 2, 10, 3 } else { New-Object Windows.Thickness 18, 5, 18, 7 }
-        $pad = New-Object Windows.Media.Animation.ThicknessAnimation $to, ([TimeSpan]::FromMilliseconds(300))
+        $pad = New-Object Windows.Media.Animation.ThicknessAnimation (Get-PillPadding $script:edge $faded), ([TimeSpan]::FromMilliseconds(300))
         $pad.EasingFunction = $easeOut
         $pill.BeginAnimation([Windows.Controls.Border]::PaddingProperty, $pad)
     }
@@ -1309,39 +1891,195 @@ function Update-Look {
     Set-Tucked ($resting -and $limit -gt 0 -and ((Get-Date) - $script:lastActivity).TotalSeconds -ge $limit)
 }
 
-# --- Dragging: slide along the top edge of any monitor ---
+# --- Dragging ---
+# A floater takes the notch's place while it moves, so the notch itself is hidden from the moment
+# the floater has taken over ("Lifted") until it has flown to where it was dropped ("Landed").
 $script:dragStart = $null
 $script:dragging = $false
+$script:drag = $null      # @{ Held; Lifted; Dropped; GrabX; GrabY; Mount; Screen; Stuck }
+
+function New-Floater($fill, $line, [switch]$Face) {
+    [xml]$x = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="BotBar"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:bar="clr-namespace:BotBar;assembly=BOTBAR"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent" Topmost="True" ShowInTaskbar="False"
+        ShowActivated="False" ResizeMode="NoResize" IsHitTestVisible="False" UseLayoutRounding="True"
+        Left="-32000" Top="-32000" Width="300" Height="300">
+  <bar:Skin x:Name="Pill" HorizontalAlignment="Center" VerticalAlignment="Center">
+    <Rectangle Name="Face" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+  </bar:Skin>
+</Window>
+'@.Replace('assembly=BOTBAR', "assembly=$([BotBar.Skin].Assembly.GetName().Name)")
+    $w = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $x))
+    $p = $w.FindName('Pill'); $f = $w.FindName('Face')
+    $p.Background = $brushes.ConvertFromString($fill)
+    if ($line) { $p.BorderBrush = $brushes.ConvertFromString($line); $p.BorderThickness = 1.5 }
+    if ($Face) {
+        # A live picture of the notch's own dots, so they pulse on without a jump
+        $f.Fill = New-Object Windows.Media.VisualBrush $summary
+        $f.Fill.Stretch = 'None'
+    }
+    @{ Pill = $p; Face = $f; Motion = New-Object BotBar.Floater $w, $p, $f }
+}
+
+# Made once the notch is on screen, so the first drag doesn't have to wait for them.
+function Initialize-Dragging {
+    $script:ghost = New-Floater '#334DA3FF' '#B34DA3FF'
+    $script:carrier = New-Floater '#F2000000' -Face
+    $script:ghost.Motion.Behind = $script:carrier.Motion
+    $script:carrier.Motion.Add_Lifted({ Complete-Lift })
+    $script:carrier.Motion.Add_Moved({ Update-Drag })
+    $script:carrier.Motion.Add_Dropped({ Stop-Drag })
+    $script:carrier.Motion.Add_Landed({ Complete-Landing })
+    # Code is slow the first time it runs, which would show as a hitch in the first drag. So run it
+    # now: once through the placing, and a few unseen frames of the outline, far off-screen.
+    $b = (Get-Screen).Bounds
+    $size = Get-PillSize
+    foreach ($snap in $false, $true) { $mount = Get-DragMount $b.Location $b.Location $b $b 1 $snap 'Top' }
+    [void](Get-MountCentre $mount.Edge $mount.Offset $size $b $b 1)
+    $script:ghost.Motion.Lift(-32000, -32000, $size.Width, $size.Height, (Get-PillRadius 'TopLeft'), 'TopLeft', (New-Object Windows.Point 20, 20), 0, 1)
+    $script:ghost.Motion.Fade()
+}
+
+# Swap the notch for the floater, which starts out as big as the notch is now, open or not, and
+# shrinks to the closed size under the cursor.
+function Start-Drag([switch]$Held) {
+    if ($script:dragging -or $script:carrier.Motion.Active) { return $false }
+    $scale = Get-Scale
+    $size = Get-PillSize
+    $at = $slot.TransformToAncestor($window).Transform((New-Object Windows.Point 0, 0))
+    $x = ($window.Left + $at.X + $slot.ActualWidth / 2) * $scale
+    $y = ($window.Top + $at.Y + $slot.ActualHeight / 2) * $scale
+    $c = [System.Windows.Forms.Cursor]::Position
+    $script:drag = @{
+        Held = [bool]$Held; Lifted = $false; Dropped = -not $Held; Mount = $null; Screen = $null; Stuck = $true
+        GrabX = [math]::Max(-0.4, [math]::Min(0.4, ($c.X - $x) / ($size.Width * $scale)))
+        GrabY = [math]::Max(-0.4, [math]::Min(0.4, ($c.Y - $y) / ($size.Height * $scale)))
+    }
+    $script:dragging = $true
+    Set-Face $size
+    $script:carrier.Motion.Lift($x, $y, $slot.ActualWidth, $slot.ActualHeight, $pill.CornerRadius, $pill.Corner, (New-Object Windows.Point $pill.CutX, $pill.CutY), 1, $scale)
+    if ($Held) { $script:carrier.Motion.Hold() }
+    $true
+}
+
+function Set-Face($size) {
+    $pad = Get-PillPadding $script:edge $false
+    $script:carrier.Pill.Padding = $pad
+    $script:carrier.Face.Width = $size.Width - $pad.Left - $pad.Right
+    $script:carrier.Face.Height = $size.Height - $pad.Top - $pad.Bottom
+}
+
+# The floater is showing: hide the notch and close its lists at once. From here it can be laid out
+# for another edge without anyone seeing.
+function Complete-Lift {
+    $script:drag.Lifted = $true
+    $window.Opacity = 0
+    foreach ($panel in $alertsPanel, $details) {
+        $box = $panel.Parent.Parent
+        $box.Tag = $false
+        $box.BeginAnimation([Windows.FrameworkElement]::WidthProperty, $null)
+        $box.BeginAnimation([Windows.FrameworkElement]::HeightProperty, $null)
+        $panel.BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+    }
+    Set-Over $false
+    Update-Look   # leaves the dimmed idle state
+    if ($script:drag.Held) { Update-Drag }
+    if ($script:drag.Dropped) { Start-Landing }
+}
+
+# The cursor moved: the floater follows it, but sticks to a place it could be dropped in once close.
+# Until then an outline shows where it would go.
+function Update-Drag {
+    $d = $script:drag
+    $scale = Get-Scale
+    $c = New-Object Drawing.Point $script:carrier.Motion.CursorX, $script:carrier.Motion.CursorY
+    $d.Screen = [System.Windows.Forms.Screen]::FromPoint($c)
+    $b = $d.Screen.Bounds; $area = $d.Screen.WorkingArea
+    $size = Get-PillSize
+    $centre = New-Object Windows.Point ($c.X - $d.GrabX * $size.Width * $scale), ($c.Y - $d.GrabY * $size.Height * $scale)
+    $d.Mount = Get-DragMount $c $centre $b $area $scale $settings.Snap $script:edge
+    if ($d.Mount.Edge -ne $script:edge) {
+        $was = "$($summary.Orientation) $($summary.Corner)"
+        Set-Edge $d.Mount.Edge
+        $size = Get-PillSize
+        if ("$($summary.Orientation) $($summary.Corner)" -ne $was) { $script:carrier.Motion.Refresh() }
+    }
+    Set-Face $size
+    $spot = Get-MountCentre $d.Mount.Edge $d.Mount.Offset $size $b $area $scale
+    # Pushed past the edge of the screen counts as up against it.
+    $halfX = $size.Width * $scale / 2; $halfY = $size.Height * $scale / 2
+    $nearX = [math]::Max($b.X + $halfX, [math]::Min($b.X + $b.Width - $halfX, $centre.X))
+    $nearY = [math]::Max($b.Y + $halfY, [math]::Min($b.Y + $b.Height - $halfY, $centre.Y))
+    $away = [math]::Sqrt([math]::Pow($nearX - $spot.X, 2) + [math]::Pow($nearY - $spot.Y, 2))
+    # Pulling it off takes a little more than putting it on.
+    $d.Stuck = -not $settings.Snap -or $away -lt $scale * $(if ($d.Stuck) { 70 } else { 50 })
+    $radius = Get-PillRadius $script:edge
+    $corner = $summary.Corner; $cut = Get-PillCut $size
+    if ($d.Stuck) {
+        $script:carrier.Motion.Shape($size.Width, $size.Height, $radius, $corner, $cut)
+        $script:carrier.Motion.Aim($spot.X, $spot.Y, 38)
+        $script:ghost.Motion.Fade()
+    } else {
+        $round = New-Object Windows.CornerRadius ([math]::Min($size.Width - $cut.X, $size.Height - $cut.Y) / 2)
+        $script:carrier.Motion.Shape($size.Width, $size.Height, $round, $corner, $cut)
+        $script:carrier.Motion.Follow($d.GrabX, $d.GrabY, 60)
+        $script:ghost.Motion.Glide($spot.X, $spot.Y, $size.Width, $size.Height, $radius, $corner, $cut, $scale)
+    }
+}
+
+function Stop-Drag {
+    $script:drag.Dropped = $true
+    if ($script:drag.Lifted) { Update-Drag; Start-Landing }   # otherwise Complete-Lift does it
+}
+
+# Dropped: put the hidden notch in its new place and fly the floater there.
+function Start-Landing {
+    $d = $script:drag
+    if ($d.Mount) {
+        $settings.Monitor = $d.Screen.DeviceName
+        $settings.Edge = $d.Mount.Edge
+        $settings.Position = 'Custom'
+        $settings.Offset = $d.Mount.Offset
+        Save-Settings
+    }
+    Set-Position -Landing
+    Set-OnTop   # still unseen, so the taskbar can't flash over it when it appears
+    $size = Get-PillSize
+    Set-Face $size
+    $scale = Get-Scale
+    $at = $slot.TransformToAncestor($window).Transform((New-Object Windows.Point 0, 0))
+    $script:ghost.Motion.Fade()
+    $script:carrier.Motion.Shape($size.Width, $size.Height, (Get-PillRadius $script:edge), $summary.Corner, (Get-PillCut $size))
+    $script:carrier.Motion.Land(($window.Left + $at.X + $slot.ActualWidth / 2) * $scale, ($window.Top + $at.Y + $slot.ActualHeight / 2) * $scale, 24)
+}
+
+function Complete-Landing {
+    $script:dragging = $false
+    $script:drag = $null
+    if ($pill.IsMouseCaptured) { $pill.ReleaseMouseCapture() }
+    Update-Look
+    $script:lastSignature = $null
+    Update-Bar     # opens an alert that came in on the way
+}
+
+# Moves the notch to where the settings now say, the same way a drop does.
+function Move-Notch {
+    if (-not (Start-Drag)) { Set-Position }
+}
+
 $pill.Add_MouseLeftButtonDown({ if (-not $settings.Locked) { $script:dragStart = [System.Windows.Forms.Cursor]::Position } })
 $pill.Add_MouseMove({
-    if (-not $script:dragStart) { return }
+    if ($script:dragging -or -not $script:dragStart) { return }
+    if ($_.LeftButton -ne 'Pressed') { $script:dragStart = $null; return }
     $c = [System.Windows.Forms.Cursor]::Position
-    if (-not $script:dragging) {
-        if ($_.LeftButton -ne 'Pressed') { $script:dragStart = $null; return }
-        if ([math]::Abs($c.X - $script:dragStart.X) + [math]::Abs($c.Y - $script:dragStart.Y) -lt 6) { return }
-        # Capturing the mouse also keeps the release from counting as a click on a session row.
-        $script:dragging = $true
-        Set-Open $details $false
-        [void]$pill.CaptureMouse()
-    }
-    $scale = Get-Scale
-    $b = [System.Windows.Forms.Screen]::FromPoint($c).Bounds
-    $window.Top = $b.Y / $scale
-    Set-Centre ($c.X / $scale) ($b.X / $scale) ($b.Width / $scale)
+    if ([math]::Abs($c.X - $script:dragStart.X) + [math]::Abs($c.Y - $script:dragStart.Y) -lt 5) { return }
+    # Capturing the mouse also keeps the release from counting as a click on a session row.
+    if (Start-Drag -Held) { $script:dragStart = $null; [void]$pill.CaptureMouse() }
 })
 $pill.Add_MouseLeftButtonUp({
     $script:dragStart = $null
-    if (-not $script:dragging) { return }
-    $script:dragging = $false
-    $pill.ReleaseMouseCapture()
-    $c = [System.Windows.Forms.Cursor]::Position
-    $screen = [System.Windows.Forms.Screen]::FromPoint($c)
-    $b = $screen.Bounds
-    $settings.Monitor = $screen.DeviceName
-    $settings.Position = 'Custom'
-    $settings.Offset = [math]::Round([math]::Max(0, [math]::Min(1, ($c.X - $b.X) / $b.Width)), 4)
-    Save-Settings
-    Set-Position
+    if ($pill.IsMouseCaptured) { $pill.ReleaseMouseCapture() }
 })
 
 # --- Bug reports: a small window that sends a log, with an optional note and email, to nvnx.dev ---
@@ -1400,7 +2138,7 @@ function Get-ReportLog {
         $lines += "  ${i}: $($b.Width)x$($b.Height) at $($b.X),$($b.Y)$(if ($s.Primary) { ' (primary)' })"
     }
     $codex = try { if (Test-CodexHooks) { 'on' } else { 'off' } } catch { 'unknown' }
-    $lines += "Position: $($settings.Position); updates: $($settings.UpdateMode); Codex tracking: $codex; WSL tracking: $(if (-not (Test-WslInstalled)) { 'no WSL' } elseif ($settings.Wsl) { 'on' } else { 'off' })"
+    $lines += "Position: $($settings.Edge) $($settings.Position); updates: $($settings.UpdateMode); Codex tracking: $codex; WSL tracking: $(if (-not (Test-WslInstalled)) { 'no WSL' } elseif ($settings.Wsl) { 'on' } else { 'off' })"
     $lines += '', '--- error log ---'
     $head = ($lines -join "`n") + "`n"
     $errors = ''
@@ -1745,20 +2483,17 @@ function Build-Menu {
         [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
     }
 
-    $choices = @(Get-ScreenChoices ([System.Windows.Forms.Screen]::AllScreens) $settings.Monitor)
-    if ($choices.Count -gt 2) {   # more than "Main screen" and the only screen there is
-        $screenMenu = Add-MenuItem $menu 'Screen'
-        foreach ($c in $choices) {
-            $item = Add-MenuItem $screenMenu $c.Label $c.Checked { $settings.Monitor = $this.Tag; Save-Settings; Set-Position; Update-Look }
-            $item.Tag = $c.Device
-            $item.IsEnabled = $c.Connected
+    [void](Add-MenuItem $menu 'Snap to sides and corners' $settings.Snap {
+        $settings.Snap = -not $settings.Snap
+        # Unticked, the notch belongs at the top: bring it back from a side or corner.
+        if (-not $settings.Snap -and $script:edge -ne 'Top') {
+            $settings.Offset = if ($script:edge -like '*Left') { 0 } else { 1 }
+            $settings.Position = 'Custom'
+            $settings.Edge = 'Top'
+            Move-Notch
         }
-    }
-    $snap = Add-MenuItem $menu 'Snap to'
-    foreach ($p in 'Left', 'Center', 'Right') {
-        $item = Add-MenuItem $snap $p ($settings.Position -eq $p) { $settings.Position = $this.Tag; Save-Settings; Set-Position }
-        $item.Tag = $p
-    }
+        Save-Settings
+    })
     Add-Toggle 'Lock position' 'Locked'
     [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
 
@@ -1838,17 +2573,25 @@ $menu.Add_Opened({ Build-Menu; [void]$window.Activate() })
 # fire spuriously while the notch resizes under the cursor and make it flicker.
 $hover = New-Object Windows.Threading.DispatcherTimer
 $hover.Interval = [TimeSpan]::FromMilliseconds(40)
+$script:outside = 0
 $hover.Add_Tick({
     if ($menu.IsOpen -or $script:dragging) { return }
+    Update-OverTaskbar
     $c = [System.Windows.Forms.Cursor]::Position
     $p = $slot.PointFromScreen((New-Object Windows.Point $c.X, $c.Y))
-    # A little slack around the notch so the small idle version is still easy to hit.
+    # A little slack around the notch so the small idle version is still easy to hit, but none past
+    # the edge it is on, where the next screen may be.
     $slack = 12
-    $over = -not $script:hidden -and $p.X -ge -$slack -and $p.Y -ge 0 -and
-            $p.X -le $slot.ActualWidth + $slack -and $p.Y -le $slot.ActualHeight + $slack
-    if ([bool]$detailsBox.Tag -ne $over) { Set-Open $details $over; Update-Look }
+    $over = -not $script:hidden -and -not $pill.InCut($p, $slack) -and
+            $p.X -ge $(if ($script:edge -like '*Left') { 0 } else { -$slack }) -and
+            $p.Y -ge $(if ($script:edge -like 'Top*') { 0 } else { -$slack }) -and
+            $p.X -lt $slot.ActualWidth + $(if ($script:edge -like '*Right') { 0 } else { $slack }) -and
+            $p.Y -lt $slot.ActualHeight + $(if ($script:edge -like 'Bottom*') { 0 } else { $slack })
+    # Slipping off for a moment doesn't close it.
+    $script:outside = if ($over) { 0 } else { $script:outside + 1 }
+    if ($over -ne [bool]$detailsBox.Tag -and ($over -or $script:outside -ge 4)) { Set-Open $details $over; Update-Look }
 })
-$window.Add_ContentRendered({ Set-Position; $hover.Start() })
+$window.Add_ContentRendered({ Set-Position; Initialize-Dragging; $hover.Start() })
 
 # Tool window: stays out of Alt-Tab.
 $window.Add_SourceInitialized({

@@ -26,7 +26,7 @@ BotBar reads every `.json` file there once a second.
 
 | Field | Required | What it is |
 | --- | --- | --- |
-| `tool` | Yes | The agent's name, shown when you hover a row |
+| `tool` | Yes | The agent's name, which keeps its sessions apart from other agents' sessions |
 | `pid` | Yes | The Windows process ID of the agent itself, not of a short-lived hook. The session is listed while this process runs, and clicking it brings that process's window or terminal to the front |
 | `status` | Yes | `busy` (working), `waiting` (needs you) or `idle` (finished). Anything else counts as `idle` |
 | `statusUpdatedAt` | No | When the status last changed, in milliseconds since 1970 (UTC). Defaults to when the file was last written |

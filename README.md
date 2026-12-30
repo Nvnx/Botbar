@@ -38,7 +38,9 @@ When a session finishes or needs you, the notch drops down and plays a short chi
 
 ![An alert: one session needs you, another finished in 9 minutes](screenshots/closeup-alert.png)
 
-**Drag** the notch along the top of any monitor to move it. **Right-click** it for the rest: which screen, one- or two-line rows, hiding finished sessions, idle and fullscreen behaviour, sounds, Codex and WSL tracking, updates and **Report a bug**.
+**Drag** the notch along the top of any monitor to move it. Right-click it and tick **Snap to sides and corners** to drop it on the left or right side or in any corner too, where it bends round the corner (over the taskbar at the bottom): an outline shows where it will land.
+
+**Right-click** it for the rest: locking its position, one- or two-line rows, hiding finished sessions, idle and fullscreen behaviour, sounds, Codex and WSL tracking, updates and **Report a bug**.
 
 ![One-line rows](screenshots/closeup-oneline.png)
 
