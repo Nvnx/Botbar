@@ -40,6 +40,8 @@ When a session finishes or needs you, the notch drops down and plays a short chi
 
 **Drag** the notch along the top of any monitor to move it. Right-click it and tick **Snap to sides and corners** to drop it on the left or right side or in any corner too, where it bends round the corner (over the taskbar at the bottom): an outline shows where it will land.
 
+Tick **Keep in the taskbar** to have it as a small pill at the left end of the taskbar instead, with the list opening upwards. Dragging then moves it to the taskbar of another monitor. It suits a taskbar with centred icons and no widgets button, which leaves that end free.
+
 **Right-click** it for the rest: locking its position, one- or two-line rows, hiding finished sessions, idle and fullscreen behaviour, sounds, Codex and WSL tracking, updates and **Report a bug**.
 
 ![One-line rows](screenshots/closeup-oneline.png)

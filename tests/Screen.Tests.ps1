@@ -88,6 +88,29 @@ Describe 'Dragging to an edge or corner' {
     }
 }
 
+Describe 'Keeping it in the taskbar' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+        . ([scriptblock]::Create((Get-BotBarCode -Function 'Get-MountCentre')))
+        Add-Type -AssemblyName PresentationFramework
+        $bounds = [pscustomobject]@{ X = 2560; Y = -100; Width = 1920; Height = 1080 }
+        function Get-Middle([int]$taskbar, $scale) {
+            $area = [pscustomobject]@{ X = 2560; Y = -100; Width = 1920; Height = 1080 - $taskbar }
+            Get-MountCentre 'BottomBarLeft' 0.5 ([pscustomobject]@{ Width = 88; Height = 24 }) $bounds $area $scale
+        }
+    }
+
+    It 'sits halfway up the taskbar, at its left end' {
+        Assert-Equal '2608,964' "$(Get-Middle 32 1)" 'the middle in a small taskbar'
+        Assert-Equal '2608,956' "$(Get-Middle 48 1)" 'the middle in a normal taskbar'
+        Assert-Equal '2632,944' "$(Get-Middle 72 1.5)" 'the middle at 150%'
+    }
+
+    It 'stays on the screen when the taskbar takes up no room' {
+        Assert-Equal '2608,964' "$(Get-Middle 0 1)" 'the middle with a taskbar that hides itself'
+    }
+}
+
 Describe 'Hiding under fullscreen apps' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
@@ -186,6 +209,17 @@ Describe 'Listing windows' {
                 for ($i = 1; $i -lt $count; $i++) { Assert-True ($at[$i].X -ge $at[$i - 1].X) "$corner to read from left to right" }
             }
         }
+    }
+
+    It 'is a plain row in the taskbar' {
+        Add-Type -AssemblyName PresentationFramework
+        $bend = New-Object BotBar.Bend
+        $bend.Orientation = 'Horizontal'; $bend.Corner = 'BottomLeft'; $bend.Flat = $true
+        for ($i = 0; $i -lt 5; $i++) { $d = New-Object Windows.Controls.Border; $d.Width = 16; $d.Height = 16; [void]$bend.Children.Add($d) }
+        $bend.Measure((New-Object Windows.Size 500, 500))
+        Assert-Equal '80,16' "$($bend.DesiredSize)" 'the size of 5 dots'
+        Assert-True (-not $bend.Bent) 'no bend'
+        Assert-Equal 16 $bend.Beside 'the lists to open above the dots'
     }
 
     It 'compiles and reads the windows of this PC' {

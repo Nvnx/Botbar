@@ -147,6 +147,9 @@ namespace BotBar {
     public class Bend : StackPanel {
         string corner = "";
         public string Corner { get { return corner; } set { corner = value; InvalidateMeasure(); } }
+        // In the taskbar: a plain row, which the lists open above from the same corner.
+        bool flat;
+        public bool Flat { get { return flat; } set { flat = value; InvalidateMeasure(); } }
         public double Column { get; private set; }   // how wide the part down the side is
         public double Row { get; private set; }      // how high the part along the top or bottom is
 
@@ -159,9 +162,9 @@ namespace BotBar {
             return part;
         }
         // A single dot has nothing to bend: it gets a plain round corner.
-        public bool Bent { get { return InternalChildren.Count > 1; } }
+        public bool Bent { get { return !flat && InternalChildren.Count > 1; } }
         // How far from the edge along the top or bottom the lists start: next to a single dot, not below it.
-        public double Beside { get { return Bent ? Row : 0; } }
+        public double Beside { get { return Bent || flat ? Row : 0; } }
         // With no dot in the corner the two next to it move in, or they would sit further apart than the rest.
         // The most when they are the only two, to keep that shape compact.
         double Pull { get { return !Bent || Middle != null || Column > 16 || Row > 18 ? 0 : InternalChildren.Count == 2 ? 4 : 2; } }
@@ -169,6 +172,7 @@ namespace BotBar {
 
         protected override Size MeasureOverride(Size room) {
             if (corner == "") return base.MeasureOverride(room);
+            if (flat) { Size s = base.MeasureOverride(room); Column = 0; Row = s.Height; return s; }
             foreach (UIElement c in InternalChildren) c.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             double along = 0, down = 0;
             Column = Row = 16;   // the space one dot takes
@@ -179,7 +183,7 @@ namespace BotBar {
         }
 
         protected override Size ArrangeOverride(Size size) {
-            if (corner == "") return base.ArrangeOverride(size);
+            if (corner == "" || flat) return base.ArrangeOverride(size);
             double x = Column - Pull, y = Row - Pull;
             if (Middle != null) Put(Middle, 0, 0, Column, Row, size);
             foreach (var c in Part(false)) { Put(c, x, 0, c.DesiredSize.Width, Row, size); x += c.DesiredSize.Width; }
@@ -510,6 +514,7 @@ $settings = @{
     Monitor = ''; Position = 'Center'; Offset = 0.5; Locked = $false
     Snap = $false           # dragging can also put the notch on a side or in a corner
     Edge = 'Top'            # where it is: Top, Left, Right, TopLeft, TopRight, BottomLeft or BottomRight
+    Taskbar = $false        # keep it in the taskbar instead, at the left end; Edge is where it goes back to
     ShowDone = $true; Sound = $true; FadeIdle = $true; HideFullscreen = $true; TwoLine = $true
     HideAfterMinutes = 5    # slide away after this long with no session activity; 0 = never
     UpdateMode = 'Notify'   # Auto = install new releases by itself, Notify = just say so, Off = never check
@@ -1563,6 +1568,7 @@ function Update-Bar {
 
 # --- Placement ---
 # The edge of the screen the notch is on. While dragging it can differ from the saved one.
+# BottomBarLeft is the left end of the taskbar, where the notch is a small pill with some space around it.
 $script:edge = 'Top'
 
 function Get-Screen {
@@ -1582,6 +1588,7 @@ function Get-Corner($edge) { if ($edge -match '^(Top|Bottom)(Left|Right)$') { $e
 # The space past the dots at the ends of the notch: snug around a few, a little more with every dot
 # after that. Round a corner even a few need enough length for the dip between the halves.
 function Get-End {
+    if ($script:edge -eq 'BottomBarLeft') { return 4 }   # as much as above and below
     $least = if (-not $summary.Corner -or -not $summary.Bent) { 7 } else { @{ 2 = 14; 3 = 15 }[$summary.Children.Count] }
     if (-not $least) { $least = 12 }
     [math]::Max($least, [math]::Min(13, $summary.Children.Count + 5))
@@ -1590,6 +1597,7 @@ function Get-End {
 # The space between the dots and the edge of the screen. Round a corner a few dots sit closer to it,
 # which makes the halves thinner and the dip between them deeper.
 function Get-Outer {
+    if ($script:edge -eq 'BottomBarLeft') { return 4 }
     $dots = $summary.Children.Count
     if ($summary.Corner -and $summary.Bent -and $summary.Children[0] -is [Windows.Shapes.Ellipse]) { [math]::Max(2, [math]::Min(5, $dots - 1)) } else { 5 }
 }
@@ -1597,6 +1605,7 @@ function Get-Outer {
 # Space between the notch's border and its dots. On the sides it is the top layout turned a quarter,
 # and in a corner the ends of the notch are to the right (or left) and below (or above).
 function Get-PillPadding($edge, $faded) {
+    if ($edge -eq 'BottomBarLeft') { return New-Object Windows.Thickness 4 }   # small enough already when idle
     $along, $outer, $inner = if ($faded) { ((Get-End) - 4), 2, 3 } else { (Get-End), (Get-Outer), 7 }
     switch ($edge) {
         'Left'        { New-Object Windows.Thickness $outer, $along, $inner, $along }
@@ -1619,6 +1628,7 @@ function Get-PillRadius($edge) {
         'TopRight'    { New-Object Windows.CornerRadius 0, 0, 0, $end }
         'BottomLeft'  { New-Object Windows.CornerRadius 0, $end, 0, 0 }
         'BottomRight' { New-Object Windows.CornerRadius $end, 0, 0, 0 }
+        'BottomBarLeft' { New-Object Windows.CornerRadius 12 }
         default       { New-Object Windows.CornerRadius 0, 0, $end, $end }
     }
 }
@@ -1627,14 +1637,16 @@ function Get-ChipMargin { if (Get-Corner $script:edge) { '4,1,4,1' } elseif ($sc
 
 # Lays the notch out for one edge or corner. On the sides the dots run down the edge and the lists
 # open beside them. In a corner they bend round it and the lists open inside the bend, upwards at the
-# bottom.
+# bottom. In the taskbar they are a plain row, and the lists open upwards from it.
 function Set-Edge($edge) {
-    if ($edge -notin 'Left', 'Right', 'TopLeft', 'TopRight', 'BottomLeft', 'BottomRight') { $edge = 'Top' }
+    if ($edge -notin 'Left', 'Right', 'TopLeft', 'TopRight', 'BottomLeft', 'BottomRight', 'BottomBarLeft') { $edge = 'Top' }
     if ($edge -eq $script:edge) { return }
     $script:edge = $edge
     $side = $edge -in 'Left', 'Right'
     $low = $edge -like 'Bottom*'
-    $corner = Get-Corner $edge
+    $bar = $edge -eq 'BottomBarLeft'
+    $corner = if ($bar) { 'BottomLeft' } else { Get-Corner $edge }
+    $summary.Flat = $bar
     $summary.Corner = $corner; $body.Corner = $corner; $pill.Corner = $corner
     [Windows.Controls.DockPanel]::SetDock($summary, $(if ($side) { $edge } else { 'Top' }))
     $summary.Orientation = if ($side) { 'Vertical' } else { 'Horizontal' }
@@ -1665,6 +1677,7 @@ function Update-Padding {
         'TopRight'    { "-$end,0,0,-$end" }
         'BottomLeft'  { "0,-$end,-$end,0" }
         'BottomRight' { "-$end,-$end,0,0" }
+        'BottomBarLeft' { "0,-$end,-$end,0" }
         'Top'         { "-$end,0,-$end,0" }
         default       { "0,-$end,0,-$end" }
     }
@@ -1678,6 +1691,7 @@ function Update-Padding {
         'TopRight'    { "$gap,$rest,$rest,$gap" }
         'BottomLeft'  { "$rest,$gap,$gap,$rest" }
         'BottomRight' { "$gap,$gap,$rest,$rest" }
+        'BottomBarLeft' { "$rest,$gap,$gap,$rest" }
         default       { "$gap,$dots,$gap,$rest" }
     }
     $alertsPanel.Margin = $around; $details.Margin = $around
@@ -1728,8 +1742,16 @@ function Get-DragMount($cursor, $centre, $bounds, $area, $scale, $snap, $current
 
 # The centre, in screen pixels, of a closed notch of this size in that place. The sides keep to
 # the work area, which leaves the taskbar clear; the corners are the real ones, over the taskbar.
+# In the taskbar it is halfway up, 4 units in. A taskbar that hides itself, or isn't on this screen,
+# takes up no room: then it sits just as far from the bottom.
 function Get-MountCentre($edge, $offset, $size, $bounds, $area, $scale) {
     $w = $size.Width * $scale; $h = $size.Height * $scale
+    if ($edge -eq 'BottomBarLeft') {
+        $bottom = $bounds.Y + $bounds.Height
+        $bar = $bottom - $area.Y - $area.Height
+        if ($bar -lt $h) { $bar = $h + 8 * $scale }
+        return New-Object Windows.Point ($bounds.X + 4 * $scale + $w / 2), ($bottom - $bar / 2)
+    }
     $minX = $bounds.X + $w / 2; $maxX = $bounds.X + $bounds.Width - $w / 2
     $minY = $area.Y + $h / 2;   $maxY = $area.Y + $area.Height - $h / 2
     $x = if ($edge -like '*Left') { $minX } elseif ($edge -like '*Right') { $maxX }
@@ -1759,7 +1781,7 @@ function Set-Position([switch]$Landing) {
     if (-not $screen) { return }
     $script:placedOn = "$($screen.DeviceName) $($screen.Bounds) $($screen.WorkingArea)"
     $b = $screen.Bounds; $area = $screen.WorkingArea
-    Set-Edge $(if ($settings.Snap) { $settings.Edge } else { 'Top' })
+    Set-Edge $(if ($settings.Taskbar) { 'BottomBarLeft' } elseif ($settings.Snap) { $settings.Edge } else { 'Top' })
     $size = Get-PillSize
     $offset = if ($settings.Position -eq 'Custom') { $settings.Offset } else { 0.5 }
     $spot = Get-MountCentre $script:edge $offset $size $b $area $scale
@@ -1769,8 +1791,16 @@ function Set-Position([switch]$Landing) {
     }
     $tall = if ($script:edge -in 'Left', 'Right') { $area } else { $b }
     $height = [math]::Min([double]$windowHeight, $tall.Height / $scale)
-    $h = Get-Anchor ($spot.X / $scale) $size.Width $windowWidth ($b.X / $scale) ($b.Width / $scale)
-    $v = Get-Anchor ($spot.Y / $scale) $size.Height $height ($tall.Y / $scale) ($tall.Height / $scale)
+    # The space around it in the taskbar stays outside the window, so it keeps still there as it grows.
+    $gapX = $gapY = 0
+    if ($script:edge -eq 'BottomBarLeft') {
+        $gapX = ($spot.X - $b.X) / $scale - $size.Width / 2
+        $gapY = ($b.Y + $b.Height - $spot.Y) / $scale - $size.Height / 2
+        $height = [math]::Min($height, $b.Height / $scale - $gapY)
+    }
+    $script:gap = @{ X = $gapX; Y = $gapY }
+    $h = Get-Anchor ($spot.X / $scale) $size.Width $windowWidth ($b.X / $scale + $gapX) ($b.Width / $scale - $gapX)
+    $v = Get-Anchor ($spot.Y / $scale) $size.Height $height ($tall.Y / $scale) ($tall.Height / $scale - $gapY)
     $window.Height = $height
     $window.Left = $h.Start
     $window.Top = $v.Start
@@ -1783,6 +1813,7 @@ function Set-Position([switch]$Landing) {
 # Called every second: puts the notch back in place when its screen is plugged in, unplugged, moved
 # or changes resolution.
 $script:placedOn = $null
+$script:gap = @{ X = 0; Y = 0 }   # between the notch and the edges of the screen
 function Update-Screen {
     $screen = Get-Screen
     if ($screen -and "$($screen.DeviceName) $($screen.Bounds) $($screen.WorkingArea)" -ne $script:placedOn) { Set-Position }
@@ -1817,7 +1848,7 @@ function Test-Fullscreen {
 }
 
 # Tucking: the notch narrows and slides off its edge of the screen (and back). From a corner it slides
-# out diagonally, as it is.
+# out diagonally, as it is, and in the taskbar it sinks away.
 $squeeze = New-Object Windows.Media.ScaleTransform
 $slide   = New-Object Windows.Media.TranslateTransform
 $tuck    = New-Object Windows.Media.TransformGroup
@@ -1832,14 +1863,15 @@ function Set-Tucked($away) {
     $ease = New-Object Windows.Media.Animation.CubicEase
     $ease.EasingMode = if ($away) { 'EaseIn' } else { 'EaseOut' }
     $corner = Get-Corner $script:edge
+    $bar = $script:edge -eq 'BottomBarLeft'
     $offX = $pill.ActualWidth - $pill.CutX + 4
     $offY = $pill.ActualHeight - $pill.CutY + 4
     if ($script:edge -like '*Left') { $offX = -$offX }
     if ($script:edge -like 'Top*') { $offY = -$offY }
     $moves = @()
     if ($corner -or $script:edge -in 'Left', 'Right') { $moves += , @($slide, [Windows.Media.TranslateTransform]::XProperty, $offX, 0) }
-    if ($corner -or $script:edge -eq 'Top') { $moves += , @($slide, [Windows.Media.TranslateTransform]::YProperty, $offY, 0) }
-    if (-not $corner) {
+    if ($corner -or $bar -or $script:edge -eq 'Top') { $moves += , @($slide, [Windows.Media.TranslateTransform]::YProperty, $offY, 0) }
+    if (-not $corner -and -not $bar) {
         $narrow = if ($script:edge -eq 'Top') { [Windows.Media.ScaleTransform]::ScaleXProperty } else { [Windows.Media.ScaleTransform]::ScaleYProperty }
         $moves += , @($squeeze, $narrow, 0.3, 1)
     }
@@ -1857,7 +1889,7 @@ function Set-OnTop {
     [void][BotBar.Native]::SetWindowPos($hwnd, [IntPtr]::new(-1), 0, 0, 0, 0, 0x13)
 }
 
-# In a bottom corner the notch lies over the taskbar, which is topmost too and comes to the front
+# In a bottom corner, or kept in the taskbar, the notch lies over the taskbar, which is topmost too and comes to the front
 # when it is used.
 function Update-OverTaskbar {
     if ($script:edge -notlike 'Bottom*' -or $script:hidden -or $menu.IsOpen -or $script:dragging) { return }
@@ -1998,7 +2030,8 @@ function Update-Drag {
     $b = $d.Screen.Bounds; $area = $d.Screen.WorkingArea
     $size = Get-PillSize
     $centre = New-Object Windows.Point ($c.X - $d.GrabX * $size.Width * $scale), ($c.Y - $d.GrabY * $size.Height * $scale)
-    $d.Mount = Get-DragMount $c $centre $b $area $scale $settings.Snap $script:edge
+    # Kept in the taskbar, it can only go to the one on another screen.
+    $d.Mount = if ($settings.Taskbar) { @{ Edge = 'BottomBarLeft' } } else { Get-DragMount $c $centre $b $area $scale $settings.Snap $script:edge }
     if ($d.Mount.Edge -ne $script:edge) {
         $was = "$($summary.Orientation) $($summary.Corner)"
         Set-Edge $d.Mount.Edge
@@ -2013,7 +2046,7 @@ function Update-Drag {
     $nearY = [math]::Max($b.Y + $halfY, [math]::Min($b.Y + $b.Height - $halfY, $centre.Y))
     $away = [math]::Sqrt([math]::Pow($nearX - $spot.X, 2) + [math]::Pow($nearY - $spot.Y, 2))
     # Pulling it off takes a little more than putting it on.
-    $d.Stuck = -not $settings.Snap -or $away -lt $scale * $(if ($d.Stuck) { 70 } else { 50 })
+    $d.Stuck = -not ($settings.Snap -or $settings.Taskbar) -or $away -lt $scale * $(if ($d.Stuck) { 70 } else { 50 })
     $radius = Get-PillRadius $script:edge
     $corner = $summary.Corner; $cut = Get-PillCut $size
     if ($d.Stuck) {
@@ -2038,9 +2071,11 @@ function Start-Landing {
     $d = $script:drag
     if ($d.Mount) {
         $settings.Monitor = $d.Screen.DeviceName
-        $settings.Edge = $d.Mount.Edge
-        $settings.Position = 'Custom'
-        $settings.Offset = $d.Mount.Offset
+        if (-not $settings.Taskbar) {
+            $settings.Edge = $d.Mount.Edge
+            $settings.Position = 'Custom'
+            $settings.Offset = $d.Mount.Offset
+        }
         Save-Settings
     }
     Set-Position -Landing
@@ -2138,7 +2173,7 @@ function Get-ReportLog {
         $lines += "  ${i}: $($b.Width)x$($b.Height) at $($b.X),$($b.Y)$(if ($s.Primary) { ' (primary)' })"
     }
     $codex = try { if (Test-CodexHooks) { 'on' } else { 'off' } } catch { 'unknown' }
-    $lines += "Position: $($settings.Edge) $($settings.Position); updates: $($settings.UpdateMode); Codex tracking: $codex; WSL tracking: $(if (-not (Test-WslInstalled)) { 'no WSL' } elseif ($settings.Wsl) { 'on' } else { 'off' })"
+    $lines += "Position: $(if ($settings.Taskbar) { 'taskbar, else ' })$($settings.Edge) $($settings.Position); updates: $($settings.UpdateMode); Codex tracking: $codex; WSL tracking: $(if (-not (Test-WslInstalled)) { 'no WSL' } elseif ($settings.Wsl) { 'on' } else { 'off' })"
     $lines += '', '--- error log ---'
     $head = ($lines -join "`n") + "`n"
     $errors = ''
@@ -2483,7 +2518,7 @@ function Build-Menu {
         [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
     }
 
-    [void](Add-MenuItem $menu 'Snap to sides and corners' $settings.Snap {
+    $snap = Add-MenuItem $menu 'Snap to sides and corners' $settings.Snap {
         $settings.Snap = -not $settings.Snap
         # Unticked, the notch belongs at the top: bring it back from a side or corner.
         if (-not $settings.Snap -and $script:edge -ne 'Top') {
@@ -2493,6 +2528,12 @@ function Build-Menu {
             Move-Notch
         }
         Save-Settings
+    }
+    $snap.IsEnabled = -not $settings.Taskbar
+    [void](Add-MenuItem $menu 'Keep in the taskbar' $settings.Taskbar {
+        $settings.Taskbar = -not $settings.Taskbar
+        Save-Settings
+        Move-Notch   # unticked, back to where it was
     })
     Add-Toggle 'Lock position' 'Locked'
     [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
@@ -2580,13 +2621,13 @@ $hover.Add_Tick({
     $c = [System.Windows.Forms.Cursor]::Position
     $p = $slot.PointFromScreen((New-Object Windows.Point $c.X, $c.Y))
     # A little slack around the notch so the small idle version is still easy to hit, but none past
-    # the edge it is on, where the next screen may be.
+    # the edge of the screen it is on, where the next one may be.
     $slack = 12
     $over = -not $script:hidden -and -not $pill.InCut($p, $slack) -and
-            $p.X -ge $(if ($script:edge -like '*Left') { 0 } else { -$slack }) -and
+            $p.X -ge $(if ($script:edge -like '*Left') { -$script:gap.X } else { -$slack }) -and
             $p.Y -ge $(if ($script:edge -like 'Top*') { 0 } else { -$slack }) -and
             $p.X -lt $slot.ActualWidth + $(if ($script:edge -like '*Right') { 0 } else { $slack }) -and
-            $p.Y -lt $slot.ActualHeight + $(if ($script:edge -like 'Bottom*') { 0 } else { $slack })
+            $p.Y -lt $slot.ActualHeight + $(if ($script:edge -like 'Bottom*') { $script:gap.Y } else { $slack })
     # Slipping off for a moment doesn't close it.
     $script:outside = if ($over) { 0 } else { $script:outside + 1 }
     if ($over -ne [bool]$detailsBox.Tag -and ($over -or $script:outside -ge 4)) { Set-Open $details $over; Update-Look }
