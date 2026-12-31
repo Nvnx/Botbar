@@ -94,20 +94,23 @@ Describe 'Keeping it in the taskbar' {
         . ([scriptblock]::Create((Get-BotBarCode -Function 'Get-MountCentre')))
         Add-Type -AssemblyName PresentationFramework
         $bounds = [pscustomobject]@{ X = 2560; Y = -100; Width = 1920; Height = 1080 }
-        function Get-Middle([int]$taskbar, $scale) {
+        function Get-Middle([int]$taskbar, $scale, $tuck) {
+            $settings = @{ TuckCorner = $tuck }
             $area = [pscustomobject]@{ X = 2560; Y = -100; Width = 1920; Height = 1080 - $taskbar }
             Get-MountCentre 'BottomBarLeft' 0.5 ([pscustomobject]@{ Width = 88; Height = 24 }) $bounds $area $scale
         }
     }
 
-    It 'sits halfway up the taskbar, at its left end' {
-        Assert-Equal '2608,964' "$(Get-Middle 32 1)" 'the middle in a small taskbar'
-        Assert-Equal '2608,956' "$(Get-Middle 48 1)" 'the middle in a normal taskbar'
-        Assert-Equal '2632,944' "$(Get-Middle 72 1.5)" 'the middle at 150%'
+    It 'sits right in the bottom left corner when tucked into it, whatever the size of the taskbar' {
+        foreach ($taskbar in 0, 32, 48) { Assert-Equal '2604,968' "$(Get-Middle $taskbar 1 $true)" "the middle with a taskbar of $taskbar" }
+        Assert-Equal '2626,962' "$(Get-Middle 72 1.5 $true)" 'the middle at 150%'
     }
 
-    It 'stays on the screen when the taskbar takes up no room' {
-        Assert-Equal '2608,964' "$(Get-Middle 0 1)" 'the middle with a taskbar that hides itself'
+    It 'sits halfway up the taskbar when not tucked into the corner' {
+        Assert-Equal '2608,964' "$(Get-Middle 32 1 $false)" 'the middle in a small taskbar'
+        Assert-Equal '2608,956' "$(Get-Middle 48 1 $false)" 'the middle in a normal taskbar'
+        Assert-Equal '2632,944' "$(Get-Middle 72 1.5 $false)" 'the middle at 150%'
+        Assert-Equal '2608,964' "$(Get-Middle 0 1 $false)" 'the middle with a taskbar that hides itself'
     }
 }
 

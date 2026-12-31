@@ -570,8 +570,10 @@ $settings = @{
     Snap = $false           # dragging can also put the notch on a side or in a corner
     Edge = 'Top'            # where it is: Top, Left, Right, TopLeft, TopRight, BottomLeft or BottomRight
     Taskbar = $false        # keep it in the taskbar instead, at the left end; Edge is where it goes back to
+    TuckCorner = $true      # in the taskbar: come out of the corner of the screen instead of floating beside it
     ShowDone = $true; Sound = $true; Volume = 50; FadeIdle = $true; HideFullscreen = $true; TwoLine = $true
     ClickOpen = $false      # open the list with a click on the notch instead of by hovering
+    AlertOpen = $true       # drop down to show a session that finished or needs you
     HideAfterMinutes = 5    # slide away after this long with no session activity; 0 = never
     UpdateMode = 'Notify'   # Auto = install new releases by itself, Notify = just say so, Off = never check
     LastUpdateCheck = ''
@@ -649,7 +651,36 @@ function Write-ErrorLog([string]$text) {
             </Border>
             <Border ClipToBounds="True" Width="0" Height="0" HorizontalAlignment="Left">
               <Canvas Width="0" Height="0" HorizontalAlignment="Center" VerticalAlignment="Top">
-                <StackPanel Name="Details" Margin="4,4,4,0"/>
+                <ScrollViewer Name="Details" Margin="4,4,4,0" Focusable="False" VerticalScrollBarVisibility="Auto">
+                  <ScrollViewer.Template>
+                    <ControlTemplate TargetType="ScrollViewer">
+                      <Grid>
+                        <ScrollContentPresenter/>
+                        <ScrollBar Name="PART_VerticalScrollBar" HorizontalAlignment="Right" Width="6" MinWidth="0" Focusable="False"
+                                   Maximum="{TemplateBinding ScrollableHeight}" ViewportSize="{TemplateBinding ViewportHeight}"
+                                   Value="{Binding VerticalOffset, Mode=OneWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                   Visibility="{TemplateBinding ComputedVerticalScrollBarVisibility}">
+                          <ScrollBar.Template>
+                            <ControlTemplate TargetType="ScrollBar">
+                              <Track Name="PART_Track" IsDirectionReversed="True">
+                                <Track.Thumb>
+                                  <Thumb Focusable="False" MinHeight="24">
+                                    <Thumb.Template>
+                                      <ControlTemplate TargetType="Thumb">
+                                        <Border Background="Transparent"><Border Width="3" CornerRadius="1.5" Background="#707070" HorizontalAlignment="Right"/></Border>
+                                      </ControlTemplate>
+                                    </Thumb.Template>
+                                  </Thumb>
+                                </Track.Thumb>
+                              </Track>
+                            </ControlTemplate>
+                          </ScrollBar.Template>
+                        </ScrollBar>
+                      </Grid>
+                    </ControlTemplate>
+                  </ScrollViewer.Template>
+                  <StackPanel Name="Rows"/>
+                </ScrollViewer>
               </Canvas>
             </Border>
           </StackPanel>
@@ -672,6 +703,7 @@ $body    = $window.FindName('Body')
 $alertsPanel = $window.FindName('Alerts')
 $details = $window.FindName('Details')
 $detailsBox = $details.Parent.Parent
+$rows    = $window.FindName('Rows')
 $menu    = $window.FindName('Menu')
 $brushes = New-Object Windows.Media.BrushConverter
 
@@ -1508,6 +1540,13 @@ function Set-Over($over, $ms = 0) {
     }
 }
 
+# The most height the rows of the list can have in the window. With more of them, it scrolls.
+function Get-ListRoom {
+    $closed = if ($script:edge -eq 'Top') { (Get-PillSize).Height } else { $pill.Padding.Top + $pill.Padding.Bottom }   # elsewhere the list covers the dots or is beside them
+    $alert = if ($alertsPanel.Parent.Parent.Tag) { $alertsPanel.DesiredSize.Height } else { 0 }
+    [math]::Max(60, $window.Height - $closed - $alert - $details.Margin.Top - $details.Margin.Bottom - 8)
+}
+
 # Each panel sits at full size inside a clipped box. Opening grows the box to fit while the
 # content fades in, so the notch widens smoothly and the text never stretches or reflows.
 # -Refit resizes an already-open box after its rows changed.
@@ -1520,6 +1559,10 @@ function Set-Open($panel, $open, [switch]$Refit) {
     $box.Tag = $open
     $w = 0; $h = 0
     if ($open) {
+        if ($panel -eq $details) {
+            $details.MaxHeight = Get-ListRoom
+            if ($changed) { $details.ScrollToTop() }
+        }
         $panel.Measure((New-Object Windows.Size ([double]::PositiveInfinity), ([double]::PositiveInfinity)))
         $w = $panel.DesiredSize.Width; $h = $panel.DesiredSize.Height
         # The content keeps still at the edge the notch is on while the box opens away from it.
@@ -1604,12 +1647,12 @@ function Update-Bar {
     }
 
     $summary.Children.Clear()
-    $details.Children.Clear()
+    $rows.Children.Clear()
 
     if (-not $sessions) {
         [void]$summary.Children.Add((New-Dot 'none'))
         $text = if ($settings.ShowDone) { 'No sessions' } else { 'Nothing in progress' }
-        [void]$details.Children.Add((New-Text $text '#888888' '8,3,8,3'))
+        [void]$rows.Children.Add((New-Text $text '#888888' '8,3,8,3'))
     } elseif ($sessions.Count -le $maxDots) {
         # One dot per session, in the same order as the list.
         foreach ($s in $sessions) {
@@ -1632,16 +1675,17 @@ function Update-Bar {
 
     Update-Padding
 
-    foreach ($s in $sessions) { [void]$details.Children.Add((New-Row $s (Get-Status $s))) }
-    if ($script:update) { [void]$details.Children.Add((New-UpdateRow)) }
+    foreach ($s in $sessions) { [void]$rows.Children.Add((New-Row $s (Get-Status $s))) }
+    if ($script:update) { [void]$rows.Children.Add((New-UpdateRow)) }
 
-    Set-Open $alertsPanel $script:alerts -Refit
+    Set-Open $alertsPanel ($script:alerts -and $settings.AlertOpen) -Refit
     Set-Open $details $detailsBox.Tag -Refit
 }
 
 # --- Placement ---
 # The edge of the screen the notch is on. While dragging it can differ from the saved one.
-# BottomBarLeft is the left end of the taskbar, where the notch is a small pill with some space around it.
+# BottomBarLeft is the left end of the taskbar, where the notch is a small pill, coming out of
+# the corner or with some space around it (TuckCorner).
 $script:edge = 'Top'
 
 function Get-Screen {
@@ -1701,7 +1745,8 @@ function Get-PillRadius($edge) {
         'TopRight'    { New-Object Windows.CornerRadius 0, 0, 0, $end }
         'BottomLeft'  { New-Object Windows.CornerRadius 0, $end, 0, 0 }
         'BottomRight' { New-Object Windows.CornerRadius $end, 0, 0, 0 }
-        'BottomBarLeft' { New-Object Windows.CornerRadius 12 }
+        # In the corner as round as it is high: a circle coming out of it
+        'BottomBarLeft' { if ($settings.TuckCorner) { New-Object Windows.CornerRadius 0, 24, 0, 0 } else { New-Object Windows.CornerRadius 12 } }
         default       { New-Object Windows.CornerRadius 0, 0, $end, $end }
     }
 }
@@ -1819,7 +1864,7 @@ function Get-DragMount($cursor, $centre, $bounds, $area, $scale, $snap, $current
 # takes up no room: then it sits just as far from the bottom.
 function Get-MountCentre($edge, $offset, $size, $bounds, $area, $scale) {
     $w = $size.Width * $scale; $h = $size.Height * $scale
-    if ($edge -eq 'BottomBarLeft') {
+    if ($edge -eq 'BottomBarLeft' -and -not $settings.TuckCorner) {
         $bottom = $bounds.Y + $bounds.Height
         $bar = $bottom - $area.Y - $area.Height
         if ($bar -lt $h) { $bar = $h + 8 * $scale }
@@ -1855,6 +1900,7 @@ function Set-Position([switch]$Landing) {
     $script:placedOn = "$($screen.DeviceName) $($screen.Bounds) $($screen.WorkingArea)"
     $b = $screen.Bounds; $area = $screen.WorkingArea
     Set-Edge $(if ($settings.Taskbar) { 'BottomBarLeft' } elseif ($settings.Snap) { $settings.Edge } else { 'Top' })
+    Update-Padding   # tucked into the corner or not is the same edge with another shape
     $size = Get-PillSize
     $offset = if ($settings.Position -eq 'Custom') { $settings.Offset } else { 0.5 }
     $spot = Get-MountCentre $script:edge $offset $size $b $area $scale
@@ -1871,7 +1917,8 @@ function Set-Position([switch]$Landing) {
         $gapY = ($b.Y + $b.Height - $spot.Y) / $scale - $size.Height / 2
         $height = [math]::Min($height, $b.Height / $scale - $gapY)
     }
-    $script:gap = @{ X = $gapX; Y = $gapY }
+    $above = ($b.Y + $b.Height - $area.Y - $area.Height) / $scale - $size.Height - $gapY
+    $script:gap = @{ X = $gapX; Y = $gapY; Above = [math]::Max(0.0, $above) }
     $h = Get-Anchor ($spot.X / $scale) $size.Width $windowWidth ($b.X / $scale + $gapX) ($b.Width / $scale - $gapX)
     $v = Get-Anchor ($spot.Y / $scale) $size.Height $height ($tall.Y / $scale) ($tall.Height / $scale - $gapY)
     $window.Height = $height
@@ -1886,7 +1933,7 @@ function Set-Position([switch]$Landing) {
 # Called every second: puts the notch back in place when its screen is plugged in, unplugged, moved
 # or changes resolution.
 $script:placedOn = $null
-$script:gap = @{ X = 0; Y = 0 }   # between the notch and the edges of the screen
+$script:gap = @{ X = 0; Y = 0; Above = 0 }   # between the notch and the edges of the screen, and the top of the taskbar
 function Update-Screen {
     $screen = Get-Screen
     if ($screen -and "$($screen.DeviceName) $($screen.Bounds) $($screen.WorkingArea)" -ne $script:placedOn) { Set-Position }
@@ -2727,8 +2774,7 @@ $menuStyles = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeRe
 $menu.Style = $menuStyles['Menu']
 
 # Icons from the font that comes with Windows
-$glyphs = @{}
-foreach ($g in @{ Update = 0xE896; Seen = 0xE7B3; Layout = 0xE8A9; Behavior = 0xE9E9; Agents = 0xE756; Startup = 0xE7E8; Updates = 0xE895; Bug = 0xEBE8; Exit = 0xE711 }.GetEnumerator()) { $glyphs[$g.Key] = "$([char]$g.Value)" }
+$glyphs = @{ Update = 0xE896; Seen = 0xE7B3; Layout = 0xE8A9; Behavior = 0xE9E9; Agents = 0xE756; Startup = 0xE7E8; Updates = 0xE895; Bug = 0xEBE8; Exit = 0xE711 }
 
 function Add-MenuItem($parent, $header, $action, $icon, $kind = '', $checked, $value = '') {
     $item = New-Object BotBar.MenuRow
@@ -2736,7 +2782,7 @@ function Add-MenuItem($parent, $header, $action, $icon, $kind = '', $checked, $v
     $item.Header = $header
     $item.Kind = $kind
     $item.Value = $value
-    if ($icon) { $item.Glyph = $glyphs[$icon] }
+    if ($icon) { $item.Glyph = "$([char]$glyphs[$icon])" }
     $item.IsChecked = [bool]$checked
     if ($kind -eq 'Label') { $item.IsEnabled = $false }
     if ($action) { $item.Add_Click($action) }
@@ -2853,6 +2899,12 @@ function Build-Menu {
         Save-Settings
         Move-Notch   # unticked, back to where it was
     })
+    $inCorner = Add-MenuItem $layout 'Tuck into the corner' -kind Switch -checked $settings.TuckCorner -action {
+        $settings.TuckCorner = -not $settings.TuckCorner
+        Save-Settings
+        Move-Notch
+    }
+    $inCorner.IsEnabled = [bool]$settings.Taskbar   # only for there
     Add-Toggle $layout 'Lock position' 'Locked'
     Add-MenuLine $layout
     [void](Add-MenuItem $layout 'Session list' -kind Label)
@@ -2862,6 +2914,7 @@ function Build-Menu {
     $behavior = Add-MenuItem $menu 'Behavior' -icon Behavior
     [void](Add-MenuItem $behavior 'Session list' -kind Label)
     Add-Toggle $behavior 'Open on click, not hover' 'ClickOpen'
+    Add-Toggle $behavior 'Open on alerts' 'AlertOpen'
     Add-MenuLine $behavior
     [void](Add-MenuItem $behavior 'When idle' -kind Label)
     Add-Toggle $behavior 'Shrink and dim' 'FadeIdle'
@@ -2953,7 +3006,7 @@ $hover.Add_Tick({
     # the edge of the screen it is on, where the next one may be.
     $slack = 12
     # Closed in the taskbar, only the taskbar itself counts and not what is just above it.
-    $above = if ($script:edge -eq 'BottomBarLeft' -and -not $detailsBox.Tag) { [math]::Min([double]$slack, $script:gap.Y) } else { $slack }
+    $above = if ($script:edge -eq 'BottomBarLeft' -and -not $detailsBox.Tag) { [math]::Min([double]$slack, $script:gap.Above) } else { $slack }
     $over = -not $script:hidden -and -not $pill.InCut($p, $slack) -and
             $p.X -ge $(if ($script:edge -like '*Left') { -$script:gap.X } else { -$slack }) -and
             $p.Y -ge $(if ($script:edge -like 'Top*') { 0 } else { -$above }) -and

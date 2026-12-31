@@ -30,17 +30,17 @@ To run it from source, clone the repo and double-click **`BotBar.vbs`**. If Wind
 
 ## Using it
 
-**Hover** over the notch for the full list, and **click** a session to jump to it. CLI sessions bring their terminal to the front, and in Windows Terminal BotBar also switches to the right tab. If it opens too easily, turn on **Behavior > Open on click, not hover**: then only a click on the notch opens the list, and moving the mouse away still closes it.
+**Hover** over the notch for the full list, and **click** a session to jump to it. CLI sessions bring their terminal to the front, and in Windows Terminal BotBar also switches to the right tab. If it opens too easily, turn on **Behavior > Open on click, not hover**: then only a click on the notch opens the list, and moving the mouse away still closes it. A list too long for the screen scrolls.
 
 ![A close-up of the open list](screenshots/closeup-expanded.png)
 
-When a session finishes or needs you, the notch drops down and plays a short chime. When nothing is happening it shrinks, dims and after a while slides out of sight, and it hides while a game or video is fullscreen.
+When a session finishes or needs you, the notch drops down and plays a short chime. Turn off **Behavior > Open on alerts** to get only the chime and the dot. When nothing is happening it shrinks, dims and after a while slides out of sight, and it hides while a game or video is fullscreen.
 
 ![An alert: one session needs you, another finished in 9 minutes](screenshots/closeup-alert.png)
 
 **Drag** the notch along the top of any monitor to move it. Right-click it and turn on **Layout > Snap to sides and corners** to drop it on the left or right side or in any corner too, where it bends round the corner (over the taskbar at the bottom): an outline shows where it will land.
 
-Turn on **Layout > Keep in the taskbar** to have it as a small pill at the left end of the taskbar instead, with the list opening upwards. Dragging then moves it to the taskbar of another monitor. It suits a taskbar with centred icons and no widgets button, which leaves that end free.
+Turn on **Layout > Keep in the taskbar** to have it as a small pill at the left end of the taskbar instead, with the list opening upwards. It comes out of the corner of the screen; turn off **Layout > Tuck into the corner** to have it float beside it. Dragging then moves it to the taskbar of another monitor. It suits a taskbar with centred icons and no widgets button, which leaves that end free.
 
 **Right-click** it for the rest: locking its position, compact one-line rows, hiding finished sessions, what it does when idle or under fullscreen apps, sounds and their volume (all under **Behavior**), Claude Code, Codex and WSL tracking, updates and **Report a bug**.
 
