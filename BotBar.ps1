@@ -539,8 +539,8 @@ namespace BotBar {
 }
 '@ -ReferencedAssemblies PresentationFramework, PresentationCore, WindowsBase, System.Xaml
 
-# The release version. build-exe.ps1 stamps it on the exe; tag GitHub releases to match (v1.1.1).
-$version = '1.1.1'
+# The release version. build-exe.ps1 stamps it on the exe; tag GitHub releases to match (v1.2.0).
+$version = '1.2.0'
 
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'BotBar.SingleInstance', [ref]$createdNew)
