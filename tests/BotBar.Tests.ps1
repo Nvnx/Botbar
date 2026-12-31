@@ -94,7 +94,7 @@ Describe 'Session files and process checks' {
         $sessionDir = New-TestFolder
         $codexSessionDir = New-TestFolder
         $agentSessionDir = Join-Path $codexSessionDir 'none'   # tested in Agents.Tests.ps1
-        $settings = @{ Wsl = $false }
+        $settings = @{ Claude = $true; Wsl = $false }
         $aliveSeconds = 7
         Set-BotBarState files @{}; Set-BotBarState alive @{}; Set-BotBarState wslFiles @()
 
@@ -123,6 +123,14 @@ Describe 'Session files and process checks' {
         Assert-Equal 'Codex' $c[0].Tool 'the tool'
         Assert-Equal 'approve shell' $c[0].Reason 'the waiting reason'
         Remove-Item (Join-Path $codexSessionDir 'codex1.json')
+    }
+
+    It 'leaves out Claude Code but not Codex with Claude Code tracking off' {
+        Write-SessionFile $codexSessionDir 'codex1' $PID $myStart 'busy' @{ tool = 'codex' }
+        $settings.Claude = $false
+        try { Assert-Equal 'codex1' (@(Get-Sessions | ForEach-Object { $_.Name }) -join ',') 'only the Codex session' }
+        finally { $settings.Claude = $true; Remove-Item (Join-Path $codexSessionDir 'codex1.json') }
+        Assert-Equal 'live' (@(Get-Sessions | ForEach-Object { $_.Name }) -join ',') 'the Claude Code session once it is back on'
     }
 
     It 'parses a file again only when it changes' {
@@ -186,7 +194,7 @@ Describe 'WSL sessions' {
         $sessionDir = New-TestFolder
         $codexSessionDir = $sessionDir
         $agentSessionDir = $sessionDir
-        $settings = @{ Wsl = $true }
+        $settings = @{ Claude = $true; Wsl = $true }
         $wslSeconds = 3
         Set-BotBarState files @{}; Set-BotBarState alive @{}; Set-BotBarState wslFiles @(); Set-BotBarState wslText @{}
         Set-BotBarState wslError $null; Set-BotBarState logged @()

@@ -30,7 +30,7 @@ To run it from source, clone the repo and double-click **`BotBar.vbs`**. If Wind
 
 ## Using it
 
-**Hover** over the notch for the full list, and **click** a session to jump to it. CLI sessions bring their terminal to the front, and in Windows Terminal BotBar also switches to the right tab.
+**Hover** over the notch for the full list, and **click** a session to jump to it. CLI sessions bring their terminal to the front, and in Windows Terminal BotBar also switches to the right tab. If it opens too easily, turn on **Behavior > Open on click, not hover**: then only a click on the notch opens the list, and moving the mouse away still closes it.
 
 ![A close-up of the open list](screenshots/closeup-expanded.png)
 
@@ -38,27 +38,27 @@ When a session finishes or needs you, the notch drops down and plays a short chi
 
 ![An alert: one session needs you, another finished in 9 minutes](screenshots/closeup-alert.png)
 
-**Drag** the notch along the top of any monitor to move it. Right-click it and tick **Snap to sides and corners** to drop it on the left or right side or in any corner too, where it bends round the corner (over the taskbar at the bottom): an outline shows where it will land.
+**Drag** the notch along the top of any monitor to move it. Right-click it and turn on **Layout > Snap to sides and corners** to drop it on the left or right side or in any corner too, where it bends round the corner (over the taskbar at the bottom): an outline shows where it will land.
 
-Tick **Keep in the taskbar** to have it as a small pill at the left end of the taskbar instead, with the list opening upwards. Dragging then moves it to the taskbar of another monitor. It suits a taskbar with centred icons and no widgets button, which leaves that end free.
+Turn on **Layout > Keep in the taskbar** to have it as a small pill at the left end of the taskbar instead, with the list opening upwards. Dragging then moves it to the taskbar of another monitor. It suits a taskbar with centred icons and no widgets button, which leaves that end free.
 
-**Right-click** it for the rest: locking its position, one- or two-line rows, hiding finished sessions, idle and fullscreen behaviour, sounds, Codex and WSL tracking, updates and **Report a bug**.
+**Right-click** it for the rest: locking its position, compact one-line rows, hiding finished sessions, what it does when idle or under fullscreen apps, sounds and their volume (all under **Behavior**), Claude Code, Codex and WSL tracking, updates and **Report a bug**.
 
 ![One-line rows](screenshots/closeup-oneline.png)
 
 ## Codex
 
-Right-click the notch and tick **Track Codex sessions**. BotBar adds a small hook to Codex, leaving your own hooks alone. Then trust it: run `/hooks` in the Codex CLI, or go to **Settings > Hooks** in the Codex app. Sessions appear once you send them a prompt.
+Right-click the notch and turn on **Agents > Track Codex sessions**. BotBar adds a small hook to Codex, leaving your own hooks alone. Then trust it: run `/hooks` in the Codex CLI, or go to **Settings > Hooks** in the Codex app. Sessions appear once you send them a prompt.
 
 ## WSL
 
-Claude Code sessions in a running WSL distro show up on their own. Untick **Track WSL sessions** to turn this off.
+Claude Code sessions in a running WSL distro show up on their own. Turn off **Agents > Track WSL sessions** to stop this.
 
 ## Good to know
 
 - BotBar checks for updates once a day. Under **Updates** you can have it install them itself, just tell you, or never check.
 - **To quit**, right-click → **Exit BotBar**.
-- **To uninstall** the portable or source version, untick **Start with Windows** and **Track Codex sessions**, quit, then delete the folder.
+- **To uninstall** the portable or source version, turn off **Start with Windows** and **Agents > Track Codex sessions**, quit, then delete the folder.
 
 ## Development
 

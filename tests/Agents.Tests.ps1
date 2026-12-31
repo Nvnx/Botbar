@@ -7,7 +7,7 @@ Describe 'Status files from other agents' {
         $agentSessionDir = New-TestFolder
         $sessionDir = Join-Path $agentSessionDir 'none'
         $codexSessionDir = $sessionDir
-        $settings = @{ Wsl = $false }
+        $settings = @{ Claude = $true; Wsl = $false }
         $aliveSeconds = 7
         Set-BotBarState files @{}; Set-BotBarState alive @{}; Set-BotBarState wslFiles @()
         $myStart = (Get-Process -Id $PID).StartTime.ToFileTimeUtc()

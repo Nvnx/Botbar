@@ -299,6 +299,68 @@ namespace BotBar {
         }
     }
 
+    // One row of the right-click menu. Kind says what is at its right end: a Switch, a Choice (ticked when
+    // it is the current one), a Drop (a field with the current choice, whose list drops down from it) or
+    // nothing. A Label is a small heading.
+    public class MenuRow : MenuItem {
+        static MenuRow() {
+            IsSubmenuOpenProperty.OverrideMetadata(typeof(MenuRow), new FrameworkPropertyMetadata(false, null, CoerceOpen));
+        }
+        // Submenus open when the mouse rests on them. A Drop would cover the rows below it that way, so
+        // it opens only when clicked or with the keyboard.
+        bool asked;
+        static object CoerceOpen(DependencyObject d, object open) {
+            var row = (MenuRow)d;
+            return (bool)open && row.IsLoaded && (row.Kind != "Drop" || row.asked || row.IsSubmenuOpen);
+        }
+        protected override void OnMouseLeftButtonDown(System.Windows.Input.MouseButtonEventArgs e) {
+            if (Kind == "Drop" && new Rect(RenderSize).Contains(e.GetPosition(this))) {
+                asked = true;
+                SetCurrentValue(IsSubmenuOpenProperty, !IsSubmenuOpen);
+                asked = false;
+                e.Handled = true;
+            } else base.OnMouseLeftButtonDown(e);
+        }
+        protected override void OnMouseLeftButtonUp(System.Windows.Input.MouseButtonEventArgs e) {
+            if (Kind == "Drop") e.Handled = true; else base.OnMouseLeftButtonUp(e);
+        }
+        public static readonly DependencyProperty KindProperty = DependencyProperty.Register("Kind", typeof(string), typeof(MenuRow), new PropertyMetadata(""));
+        public static readonly DependencyProperty GlyphProperty = DependencyProperty.Register("Glyph", typeof(string), typeof(MenuRow), new PropertyMetadata(""));
+        public static readonly DependencyProperty ValueProperty = DependencyProperty.Register("Value", typeof(string), typeof(MenuRow), new PropertyMetadata(""));
+        public Slider Slider;   // in this row: the arrow keys move it, as they would otherwise leave the submenu
+        protected override void OnKeyDown(System.Windows.Input.KeyEventArgs e) {
+            if (Slider != null && (e.Key == System.Windows.Input.Key.Left || e.Key == System.Windows.Input.Key.Right)) {
+                Slider.Value += e.Key == System.Windows.Input.Key.Left ? -5 : 5;
+                e.Handled = true;
+            } else { asked = true; base.OnKeyDown(e); asked = false; }
+        }
+        public string Kind { get { return (string)GetValue(KindProperty); } set { SetValue(KindProperty, value); } }
+        public string Glyph { get { return (string)GetValue(GlyphProperty); } set { SetValue(GlyphProperty, value); } }   // an icon
+        public string Value { get { return (string)GetValue(ValueProperty); } set { SetValue(ValueProperty, value); } }   // the current setting, in grey
+    }
+
+    // A slider that can be grabbed anywhere along its length, and moved with the mouse wheel.
+    public class Dial : Slider {
+        bool held;
+        void MoveTo(double x) {
+            const double thumb = 14;
+            Value = Math.Round(Minimum + (Maximum - Minimum) * Math.Max(0, Math.Min(1, (x - thumb / 2) / (ActualWidth - thumb))));
+        }
+        protected override void OnPreviewMouseLeftButtonDown(System.Windows.Input.MouseButtonEventArgs e) {
+            held = true; CaptureMouse(); MoveTo(e.GetPosition(this).X); e.Handled = true;
+        }
+        protected override void OnPreviewMouseMove(System.Windows.Input.MouseEventArgs e) {
+            if (e.LeftButton != System.Windows.Input.MouseButtonState.Pressed) held = false;
+            if (held) { MoveTo(e.GetPosition(this).X); e.Handled = true; }
+        }
+        protected override void OnPreviewMouseLeftButtonUp(System.Windows.Input.MouseButtonEventArgs e) {
+            held = false;
+            if (IsMouseCaptured) ReleaseMouseCapture();
+            e.Handled = true;
+        }
+        protected override void OnMouseWheel(System.Windows.Input.MouseWheelEventArgs e) { Value += e.Delta > 0 ? 5 : -5; e.Handled = true; }
+    }
+
     // A pill in a small click-through window of its own, moved on every frame. It stands in for the
     // notch while that is dragged, and a second one marks where it will land. Moving the notch's own
     // window doesn't work for this: its contents and its position reach the screen separately, so
@@ -500,13 +562,6 @@ $maxDots = 8          # above this many sessions the notch shows counts instead 
 $windowWidth = 520
 $windowHeight = 900   # less on a screen shorter than this
 
-# Finished: three rising notes. Needs you: a two-note doorbell.
-$players = @{
-    done    = New-Object System.Media.SoundPlayer ([BotBar.Synth]::Chime([double[]](880, 1108.73, 1318.51), [double[]](0, 0.09, 0.18), 0.30, 1.2, 0.05))
-    waiting = New-Object System.Media.SoundPlayer ([BotBar.Synth]::Chime([double[]](1318.51, 1046.50), [double[]](0, 0.24), 0.42, 1.4, 0.055))
-}
-foreach ($p in $players.Values) { try { $p.Load() } catch {} }
-
 # --- Settings (changed from the right-click menu, saved next to the script) ---
 $settingsPath = Join-Path $PSScriptRoot 'BotBar.settings.json'
 $startupLink  = Join-Path ([Environment]::GetFolderPath('Startup')) 'BotBar.lnk'
@@ -515,10 +570,12 @@ $settings = @{
     Snap = $false           # dragging can also put the notch on a side or in a corner
     Edge = 'Top'            # where it is: Top, Left, Right, TopLeft, TopRight, BottomLeft or BottomRight
     Taskbar = $false        # keep it in the taskbar instead, at the left end; Edge is where it goes back to
-    ShowDone = $true; Sound = $true; FadeIdle = $true; HideFullscreen = $true; TwoLine = $true
+    ShowDone = $true; Sound = $true; Volume = 50; FadeIdle = $true; HideFullscreen = $true; TwoLine = $true
+    ClickOpen = $false      # open the list with a click on the notch instead of by hovering
     HideAfterMinutes = 5    # slide away after this long with no session activity; 0 = never
     UpdateMode = 'Notify'   # Auto = install new releases by itself, Notify = just say so, Off = never check
     LastUpdateCheck = ''
+    Claude = $true          # show Claude Code sessions running in Windows
     Wsl = $true             # also show Claude Code sessions running inside WSL distros
 }
 if (Test-Path $settingsPath) {
@@ -528,6 +585,21 @@ if (Test-Path $settingsPath) {
     } catch {}
 }
 function Save-Settings { $settings | ConvertTo-Json | Set-Content $settingsPath -Encoding utf8 }
+
+# How much to turn the sounds up for a volume of 0 to 100: not at all at 50, 4 times at 100.
+function Get-Gain($volume) { [math]::Pow([math]::Max(0.0, [math]::Min(100.0, [double]$volume)) / 50, 2) }
+
+# Makes the sounds at the volume in the settings. Finished: three rising notes. Needs you: a two-note doorbell.
+$players = @{}
+function Update-Sounds {
+    $gain = Get-Gain $settings.Volume
+    foreach ($p in $players.Values) { $p.Stop() }   # one still playing would lose its data
+    $players.done    = New-Object System.Media.SoundPlayer ([BotBar.Synth]::Chime([double[]](880, 1108.73, 1318.51), [double[]](0, 0.09, 0.18), 0.30, 1.2, 0.05 * $gain))
+    $players.waiting = New-Object System.Media.SoundPlayer ([BotBar.Synth]::Chime([double[]](1318.51, 1046.50), [double[]](0, 0.24), 0.42, 1.4, 0.055 * $gain))
+    foreach ($p in $players.Values) { try { $p.Load() } catch {} }
+}
+if ($settings.Volume -isnot [ValueType]) { $settings.Volume = 50 }
+Update-Sounds
 
 # Errors BotBar runs into go in BotBar.log, next to the settings. A bug report sends the end of it.
 $errorLogPath = Join-Path $PSScriptRoot 'BotBar.log'
@@ -719,6 +791,7 @@ function Get-Sessions {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $seenFiles = @{}; $seenProcs = @{}
     foreach ($dir in $sessionDir, $codexSessionDir, $agentSessionDir) {
+        if ($dir -eq $sessionDir -and -not $settings.Claude) { continue }
         foreach ($f in Get-ChildItem $dir -Filter *.json -ErrorAction SilentlyContinue) {
             $seenFiles[$f.FullName] = $true
             $j = Read-SessionFile $f
@@ -1900,6 +1973,7 @@ function Update-OverTaskbar {
 # Hidden under fullscreen apps; small and dim while nothing is in progress, waiting or unseen;
 # tucked away entirely once nothing has happened for a while. Hovering always brings it back.
 $script:hidden = $false
+$script:near = $false     # the cursor is over it, or was a moment ago
 $script:faded = $false
 function Update-Look {
     $fullscreen = -not $menu.IsOpen -and (Test-Fullscreen)
@@ -1920,7 +1994,7 @@ function Update-Look {
 
     # BOTBAR_TUCK_SECONDS shortens the wait, for testing.
     $limit = if ($env:BOTBAR_TUCK_SECONDS) { [double]$env:BOTBAR_TUCK_SECONDS } else { 60 * $settings.HideAfterMinutes }
-    Set-Tucked ($resting -and $limit -gt 0 -and ((Get-Date) - $script:lastActivity).TotalSeconds -ge $limit)
+    Set-Tucked ($resting -and -not $script:near -and $limit -gt 0 -and ((Get-Date) - $script:lastActivity).TotalSeconds -ge $limit)
 }
 
 # --- Dragging ---
@@ -2103,18 +2177,30 @@ function Move-Notch {
     if (-not (Start-Drag)) { Set-Position }
 }
 
-$pill.Add_MouseLeftButtonDown({ if (-not $settings.Locked) { $script:dragStart = [System.Windows.Forms.Cursor]::Position } })
+$script:pressed = $false   # the mouse button went down on the notch, and it hasn't become a drag
+$pill.Add_MouseLeftButtonDown({
+    $script:pressed = $true
+    if (-not $settings.Locked) { $script:dragStart = [System.Windows.Forms.Cursor]::Position }
+})
 $pill.Add_MouseMove({
+    if ($_.LeftButton -ne 'Pressed') { $script:pressed = $false }
     if ($script:dragging -or -not $script:dragStart) { return }
     if ($_.LeftButton -ne 'Pressed') { $script:dragStart = $null; return }
     $c = [System.Windows.Forms.Cursor]::Position
     if ([math]::Abs($c.X - $script:dragStart.X) + [math]::Abs($c.Y - $script:dragStart.Y) -lt 5) { return }
     # Capturing the mouse also keeps the release from counting as a click on a session row.
-    if (Start-Drag -Held) { $script:dragStart = $null; [void]$pill.CaptureMouse() }
+    if (Start-Drag -Held) { $script:dragStart = $null; $script:pressed = $false; [void]$pill.CaptureMouse() }
 })
 $pill.Add_MouseLeftButtonUp({
     $script:dragStart = $null
     if ($pill.IsMouseCaptured) { $pill.ReleaseMouseCapture() }
+    $click = $script:pressed
+    $script:pressed = $false
+    # Clicks on the rows are theirs. Moving off the open list closes it too, as when it opens by hovering.
+    if ($click -and $settings.ClickOpen -and -not $script:dragging -and -not $details.IsMouseOver -and -not $alertsPanel.IsMouseOver) {
+        Set-Open $details (-not $detailsBox.Tag)
+        Update-Look
+    }
 })
 
 # --- Bug reports: a small window that sends a log, with an optional note and email, to nvnx.dev ---
@@ -2173,7 +2259,7 @@ function Get-ReportLog {
         $lines += "  ${i}: $($b.Width)x$($b.Height) at $($b.X),$($b.Y)$(if ($s.Primary) { ' (primary)' })"
     }
     $codex = try { if (Test-CodexHooks) { 'on' } else { 'off' } } catch { 'unknown' }
-    $lines += "Position: $(if ($settings.Taskbar) { 'taskbar, else ' })$($settings.Edge) $($settings.Position); updates: $($settings.UpdateMode); Codex tracking: $codex; WSL tracking: $(if (-not (Test-WslInstalled)) { 'no WSL' } elseif ($settings.Wsl) { 'on' } else { 'off' })"
+    $lines += "Position: $(if ($settings.Taskbar) { 'taskbar, else ' })$($settings.Edge) $($settings.Position); updates: $($settings.UpdateMode); Claude tracking: $(if ($settings.Claude) { 'on' } else { 'off' }); Codex tracking: $codex; WSL tracking: $(if (-not (Test-WslInstalled)) { 'no WSL' } elseif ($settings.Wsl) { 'on' } else { 'off' })"
     $lines += '', '--- error log ---'
     $head = ($lines -join "`n") + "`n"
     $errors = ''
@@ -2476,25 +2562,258 @@ function Show-ReportWindow {
 }
 
 # --- Right-click menu ---
-function Add-MenuItem($parent, $header, $checked, $action) {
-    $item = New-Object Windows.Controls.MenuItem
+# Dark like the notch and the report window.
+[xml]$menuXaml = @'
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:bar="clr-namespace:BotBar;assembly=BOTBAR">
+  <Style x:Key="Panel" TargetType="Border">
+    <Setter Property="Background" Value="#1A1A1A"/>
+    <Setter Property="BorderBrush" Value="#383838"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="CornerRadius" Value="10"/>
+    <Setter Property="Padding" Value="4"/>
+  </Style>
+  <Style x:Key="Menu" TargetType="ContextMenu">
+    <Setter Property="OverridesDefaultStyle" Value="True"/>
+    <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/>
+    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="Foreground" Value="#F2F2F2"/>
+    <Setter Property="UseLayoutRounding" Value="True"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="ContextMenu">
+          <Border Style="{StaticResource Panel}" MinWidth="236">
+            <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+          </Border>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+  <Style x:Key="Line" TargetType="Separator">
+    <Setter Property="OverridesDefaultStyle" Value="True"/>
+    <Setter Property="Focusable" Value="False"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Separator">
+          <Border Height="1" Background="#303030" Margin="8,4"/>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+  <Style x:Key="Dial" TargetType="bar:Dial">
+    <Setter Property="OverridesDefaultStyle" Value="True"/>
+    <Setter Property="Focusable" Value="False"/>
+    <Setter Property="Height" Value="24"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="bar:Dial">
+          <Grid Background="Transparent">
+            <Border Height="4" CornerRadius="2" Background="#4A4A4A"/>
+            <Track Name="PART_Track">
+              <Track.DecreaseRepeatButton>
+                <RepeatButton Focusable="False">
+                  <RepeatButton.Template>
+                    <ControlTemplate TargetType="RepeatButton"><Border Height="4" CornerRadius="2,0,0,2" Background="#2B7FD9" Margin="0,0,-4,0"/></ControlTemplate>
+                  </RepeatButton.Template>
+                </RepeatButton>
+              </Track.DecreaseRepeatButton>
+              <Track.Thumb>
+                <Thumb Width="14" Height="14" Focusable="False">
+                  <Thumb.Template>
+                    <ControlTemplate TargetType="Thumb"><Ellipse Fill="#FFFFFF"/></ControlTemplate>
+                  </Thumb.Template>
+                </Thumb>
+              </Track.Thumb>
+            </Track>
+          </Grid>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+  <Style x:Key="Row" TargetType="bar:MenuRow">
+    <Setter Property="OverridesDefaultStyle" Value="True"/>
+    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+    <Setter Property="Foreground" Value="#F2F2F2"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="bar:MenuRow">
+          <Grid Background="Transparent">
+            <Border Name="Back" CornerRadius="6" Height="32" Padding="10,0">
+              <Grid Name="Content">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Name="Icon" Text="{TemplateBinding Glyph}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14"
+                           Foreground="#B8B8B8" Width="26" VerticalAlignment="Center"/>
+                <ContentPresenter Grid.Column="1" ContentSource="Header" VerticalAlignment="Center" Margin="0,0,0,2"/>
+                <TextBlock Name="Value" Grid.Column="2" Text="{TemplateBinding Value}" Foreground="#8C8C8C" FontSize="12"
+                           Margin="24,0,0,2" VerticalAlignment="Center"/>
+                <Border Name="Track" Grid.Column="3" Width="32" Height="16" CornerRadius="8" Margin="24,0,0,0" BorderThickness="1"
+                        BorderBrush="#7A7A7A" Background="#262626" Visibility="Collapsed">
+                  <Ellipse Name="Thumb" Width="8" Height="8" Fill="#B8B8B8" HorizontalAlignment="Left" Margin="3,0"/>
+                </Border>
+                <Border Name="Field" Grid.Column="3" Width="160" Height="24" CornerRadius="5" Margin="24,0,0,0" Padding="9,0,8,0" BorderThickness="1"
+                        BorderBrush="#4A4A4A" Background="#262626" Visibility="Collapsed">
+                  <DockPanel>
+                    <TextBlock DockPanel.Dock="Right" Text="&#xE70D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="9"
+                               Foreground="#B8B8B8" VerticalAlignment="Center"/>
+                    <TextBlock Text="{TemplateBinding Value}" FontSize="12" VerticalAlignment="Center" Margin="0,0,0,1"/>
+                  </DockPanel>
+                </Border>
+                <TextBlock Name="Mark" Grid.Column="3" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12" Width="12"
+                           Margin="24,0,0,0" VerticalAlignment="Center" Foreground="#4DA3FF" Visibility="Collapsed"/>
+              </Grid>
+            </Border>
+            <Popup Name="PART_Popup" Placement="Right" HorizontalOffset="2" VerticalOffset="-5" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade"
+                   IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}">
+              <Border Name="List" Style="{StaticResource Panel}" MinWidth="200">
+                <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+              </Border>
+            </Popup>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="Glyph" Value=""><Setter TargetName="Icon" Property="Visibility" Value="Collapsed"/></Trigger>
+            <Trigger Property="Value" Value=""><Setter TargetName="Value" Property="Visibility" Value="Collapsed"/></Trigger>
+            <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Back" Property="Background" Value="#2E2E2E"/></Trigger>
+            <Trigger Property="IsSubmenuOpen" Value="True"><Setter TargetName="Back" Property="Background" Value="#2E2E2E"/></Trigger>
+            <Trigger Property="HasItems" Value="True">
+              <Setter TargetName="Mark" Property="Text" Value="&#xE76C;"/>
+              <Setter TargetName="Mark" Property="FontSize" Value="10"/>
+              <Setter TargetName="Mark" Property="Width" Value="10"/>
+              <Setter TargetName="Mark" Property="Margin" Value="10,0,0,0"/>
+              <Setter TargetName="Mark" Property="Foreground" Value="#8C8C8C"/>
+              <Setter TargetName="Mark" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="Kind" Value="Drop">
+              <Setter TargetName="Mark" Property="Visibility" Value="Collapsed"/>
+              <Setter TargetName="Value" Property="Visibility" Value="Collapsed"/>
+              <Setter TargetName="Field" Property="Visibility" Value="Visible"/>
+              <Setter TargetName="PART_Popup" Property="PlacementTarget" Value="{Binding ElementName=Field}"/>
+              <Setter TargetName="PART_Popup" Property="Placement" Value="Bottom"/>
+              <Setter TargetName="PART_Popup" Property="HorizontalOffset" Value="0"/>
+              <Setter TargetName="PART_Popup" Property="VerticalOffset" Value="2"/>
+              <Setter TargetName="List" Property="MinWidth" Value="160"/>
+            </Trigger>
+            <Trigger Property="Kind" Value="Switch"><Setter TargetName="Track" Property="Visibility" Value="Visible"/></Trigger>
+            <Trigger Property="Kind" Value="Choice"><Setter TargetName="Mark" Property="Visibility" Value="Hidden"/></Trigger>
+            <MultiTrigger>
+              <MultiTrigger.Conditions><Condition Property="Kind" Value="Choice"/><Condition Property="IsChecked" Value="True"/></MultiTrigger.Conditions>
+              <Setter TargetName="Mark" Property="Text" Value="&#xE73E;"/>
+              <Setter TargetName="Mark" Property="Visibility" Value="Visible"/>
+            </MultiTrigger>
+            <MultiTrigger>
+              <MultiTrigger.Conditions><Condition Property="Kind" Value="Switch"/><Condition Property="IsChecked" Value="True"/></MultiTrigger.Conditions>
+              <Setter TargetName="Track" Property="Background" Value="#2B7FD9"/>
+              <Setter TargetName="Track" Property="BorderBrush" Value="#2B7FD9"/>
+              <Setter TargetName="Thumb" Property="Fill" Value="#FFFFFF"/>
+              <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right"/>
+            </MultiTrigger>
+            <Trigger Property="Kind" Value="Accent"><Setter Property="Foreground" Value="#4DA3FF"/><Setter TargetName="Icon" Property="Foreground" Value="#4DA3FF"/></Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Content" Property="Opacity" Value="0.4"/></Trigger>
+            <Trigger Property="Kind" Value="Label">
+              <Setter Property="Foreground" Value="#8C8C8C"/>
+              <Setter Property="FontSize" Value="11"/>
+              <Setter TargetName="Back" Property="Height" Value="24"/>
+              <Setter TargetName="Content" Property="Opacity" Value="1"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+</ResourceDictionary>
+'@.Replace('assembly=BOTBAR', "assembly=$([BotBar.Skin].Assembly.GetName().Name)")
+$menuStyles = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $menuXaml))
+$menu.Style = $menuStyles['Menu']
+
+# Icons from the font that comes with Windows
+$glyphs = @{}
+foreach ($g in @{ Update = 0xE896; Seen = 0xE7B3; Layout = 0xE8A9; Behavior = 0xE9E9; Agents = 0xE756; Startup = 0xE7E8; Updates = 0xE895; Bug = 0xEBE8; Exit = 0xE711 }.GetEnumerator()) { $glyphs[$g.Key] = "$([char]$g.Value)" }
+
+function Add-MenuItem($parent, $header, $action, $icon, $kind = '', $checked, $value = '') {
+    $item = New-Object BotBar.MenuRow
+    $item.Style = $menuStyles['Row']
     $item.Header = $header
+    $item.Kind = $kind
+    $item.Value = $value
+    if ($icon) { $item.Glyph = $glyphs[$icon] }
     $item.IsChecked = [bool]$checked
+    if ($kind -eq 'Label') { $item.IsEnabled = $false }
     if ($action) { $item.Add_Click($action) }
     [void]$parent.Items.Add($item)
     $item
 }
 
-# A ticked menu entry that flips one on/off setting.
-function Add-Toggle($header, $key) {
-    $item = Add-MenuItem $menu $header $settings[$key] {
+function Add-MenuLine($parent) {
+    $line = New-Object Windows.Controls.Separator
+    $line.Style = $menuStyles['Line']
+    [void]$parent.Items.Add($line)
+}
+
+# A switch for one on/off setting. The menu stays open, to change more than one. -Opposite is for a
+# switch that is on while its setting is off.
+function Add-Toggle($parent, $header, $key, [switch]$Opposite) {
+    $item = Add-MenuItem $parent $header -kind Switch -checked ([bool]$settings[$key] -ne [bool]$Opposite) -action {
         $settings[$this.Tag] = -not $settings[$this.Tag]
+        $this.IsChecked = -not $this.IsChecked
         Save-Settings
         $script:lastSignature = $null
         Update-Bar
     }
     $item.Tag = $key
+    $item.StaysOpenOnClick = $true
 }
+
+# A field with a list of choices that drops down from it. $choices has a label for every value. The
+# menu stays open, and only the list closes.
+function Add-Drop($parent, $header, $key, $choices) {
+    $drop = Add-MenuItem $parent $header -kind Drop -value $choices[[object]$settings[$key]]
+    $drop.Tag = $key
+    foreach ($c in $choices.GetEnumerator()) {
+        $item = Add-MenuItem $drop $c.Value -kind Choice -checked ($settings[$key] -eq $c.Key) -action {
+            $list = $this.Parent
+            foreach ($i in $list.Items) { $i.IsChecked = $i -eq $this }
+            $list.Value = $this.Header
+            $list.IsSubmenuOpen = $false
+            $settings[$list.Tag] = $this.Tag
+            Save-Settings
+        }
+        $item.Tag = $c.Key
+        $item.StaysOpenOnClick = $true
+    }
+}
+
+# The volume: a slider with its value beside it. It works only while $switch, the row of the switch
+# for the sounds, is on.
+function Add-Volume($parent, $switch) {
+    $dial = New-Object BotBar.Dial
+    $dial.Style = $menuStyles['Dial']
+    $dial.Width = 120; $dial.Maximum = 100; $dial.Value = $settings.Volume
+    $dial.Margin = '20,0,0,0'
+    $number = New-Object Windows.Controls.TextBlock
+    $number.Width = 38; $number.TextAlignment = 'Right'; $number.VerticalAlignment = 'Center'
+    $number.Text = "$($dial.Value)%"
+    $dial.Tag = $number
+    $label = New-Object Windows.Controls.TextBlock
+    $label.Text = 'Volume'; $label.VerticalAlignment = 'Center'
+    $line = New-Object Windows.Controls.DockPanel
+    foreach ($c in $number, $dial) { [Windows.Controls.DockPanel]::SetDock($c, 'Right'); [void]$line.Children.Add($c) }
+    [void]$line.Children.Add($label)
+    $dial.Add_ValueChanged({
+        $this.Tag.Text = "$($this.Value)%"
+        $settings.Volume = [int]$this.Value
+        $volumeSet.Stop(); $volumeSet.Start()
+    })
+    $item = Add-MenuItem $parent $line
+    $item.Slider = $dial
+    $item.StaysOpenOnClick = $true
+    [void]$item.SetBinding([Windows.UIElement]::IsEnabledProperty, (New-Object Windows.Data.Binding 'IsChecked' -Property @{ Source = $switch }))
+}
+
+# Once the slider rests: save the volume and let it be heard.
+$volumeSet = New-Object Windows.Threading.DispatcherTimer
+$volumeSet.Interval = [TimeSpan]::FromMilliseconds(250)
+$volumeSet.Add_Tick({ $volumeSet.Stop(); $preview.Stop(); Save-Settings; Update-Sounds; Play-Sound 'done' })
 
 $preview = New-Object Windows.Threading.DispatcherTimer
 $preview.Interval = [TimeSpan]::FromMilliseconds(1500)
@@ -2505,20 +2824,19 @@ function Build-Menu {
 
     if ($script:update -and -not $script:installing) {
         $label = if ($exeInstall) { "Update to BotBar $($script:update.Version)" } else { "Download BotBar $($script:update.Version)" }
-        [void](Add-MenuItem $menu $label $false { Install-Update })
-        [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
+        [void](Add-MenuItem $menu $label { Install-Update } -icon Update -kind Accent)
     }
-
     if ($script:unseen) {
-        [void](Add-MenuItem $menu 'Mark all as seen' $false {
+        [void](Add-MenuItem $menu 'Mark all as seen' -icon Seen -action {
             foreach ($i in $script:info.Values) { $i.Unseen = $false }
             $script:lastSignature = $null
             Update-Bar
         })
-        [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
     }
+    if ($menu.Items.Count) { Add-MenuLine $menu }
 
-    $snap = Add-MenuItem $menu 'Snap to sides and corners' $settings.Snap {
+    $layout = Add-MenuItem $menu 'Layout' -icon Layout
+    $snap = Add-MenuItem $layout 'Snap to sides and corners' -kind Switch -checked $settings.Snap -action {
         $settings.Snap = -not $settings.Snap
         # Unticked, the notch belongs at the top: bring it back from a side or corner.
         if (-not $settings.Snap -and $script:edge -ne 'Top') {
@@ -2530,35 +2848,45 @@ function Build-Menu {
         Save-Settings
     }
     $snap.IsEnabled = -not $settings.Taskbar
-    [void](Add-MenuItem $menu 'Keep in the taskbar' $settings.Taskbar {
+    [void](Add-MenuItem $layout 'Keep in the taskbar' -kind Switch -checked $settings.Taskbar -action {
         $settings.Taskbar = -not $settings.Taskbar
         Save-Settings
         Move-Notch   # unticked, back to where it was
     })
-    Add-Toggle 'Lock position' 'Locked'
-    [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
+    Add-Toggle $layout 'Lock position' 'Locked'
+    Add-MenuLine $layout
+    [void](Add-MenuItem $layout 'Session list' -kind Label)
+    Add-Toggle $layout 'Show completed sessions' 'ShowDone'
+    Add-Toggle $layout 'Compact' 'TwoLine' -Opposite   # one line a row instead of two
 
-    Add-Toggle 'Show completed sessions' 'ShowDone'
-    Add-Toggle 'Two-line rows' 'TwoLine'
-    Add-Toggle 'Shrink and dim when idle' 'FadeIdle'
-    $full = Add-MenuItem $menu 'Fullscreen apps'
-    foreach ($hide in $true, $false) {
-        $label = if ($hide) { 'Hide under them' } else { 'Show on top of them' }
-        $item = Add-MenuItem $full $label ($settings.HideFullscreen -eq $hide) { $settings.HideFullscreen = $this.Tag; Save-Settings; Update-Look }
-        $item.Tag = $hide
+    $behavior = Add-MenuItem $menu 'Behavior' -icon Behavior
+    [void](Add-MenuItem $behavior 'Session list' -kind Label)
+    Add-Toggle $behavior 'Open on click, not hover' 'ClickOpen'
+    Add-MenuLine $behavior
+    [void](Add-MenuItem $behavior 'When idle' -kind Label)
+    Add-Toggle $behavior 'Shrink and dim' 'FadeIdle'
+    $times = [ordered]@{}
+    # A time set by hand in the settings file is in the list too.
+    foreach ($m in @(0..10) + $settings.HideAfterMinutes | Sort-Object -Unique) {
+        $times[[object]$m] = if ($m -eq 1) { 'After 1 minute' } elseif ($m) { "After $m minutes" } else { 'Never' }
     }
-    $away = Add-MenuItem $menu 'Slide away when idle'
-    foreach ($m in 0, 5, 10) {
-        $label = if ($m) { "After $m minutes" } else { 'Never' }
-        $item = Add-MenuItem $away $label ($settings.HideAfterMinutes -eq $m) { $settings.HideAfterMinutes = $this.Tag; Save-Settings }
-        $item.Tag = $m
-    }
-    [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
+    Add-Drop $behavior 'Slide away' 'HideAfterMinutes' $times
+    Add-MenuLine $behavior
+    [void](Add-MenuItem $behavior 'Fullscreen apps' -kind Label)
+    Add-Toggle $behavior 'Hide under them' 'HideFullscreen'
+    Add-MenuLine $behavior
+    [void](Add-MenuItem $behavior 'Sounds' -kind Label)
+    Add-Toggle $behavior 'Play a sound on alerts' 'Sound'
+    Add-Volume $behavior $behavior.Items[$behavior.Items.Count - 1]
+    $try = Add-MenuItem $behavior 'Preview sounds' { try { $players.done.Play() } catch {}; $preview.Start() }
+    $try.StaysOpenOnClick = $true
 
-    Add-Toggle 'Play a sound on alerts' 'Sound'
-    [void](Add-MenuItem $menu 'Preview sounds' $false { try { $players.done.Play() } catch {}; $preview.Start() })
-    if ((Test-Path $codexHome) -or (Test-CodexHooks)) {
-        [void](Add-MenuItem $menu 'Track Codex sessions' (Test-CodexHooks) {
+    $codex = (Test-Path $codexHome) -or (Test-CodexHooks)
+    $wsl = Test-WslInstalled
+    $agents = Add-MenuItem $menu 'Agents' -icon Agents
+    Add-Toggle $agents 'Track Claude Code sessions' 'Claude'
+    if ($codex) {
+        [void](Add-MenuItem $agents 'Track Codex sessions' -kind Switch -checked (Test-CodexHooks) -action {
             try {
                 if (Test-CodexHooks) { Uninstall-CodexHooks }
                 else {
@@ -2575,22 +2903,10 @@ function Build-Menu {
             Update-Bar
         })
     }
-    if (Test-WslInstalled) { Add-Toggle 'Track WSL sessions' 'Wsl' }
-    $updates = Add-MenuItem $menu 'Updates'
-    [void](Add-MenuItem $updates 'Check for updates now' $false { Start-UpdateCheck -Asked })
-    [void]$updates.Items.Add((New-Object Windows.Controls.Separator))
-    $modes = [ordered]@{ Auto = 'Install updates automatically'; Notify = 'Tell me when one is out'; Off = "Don't check for updates" }
-    foreach ($m in $modes.Keys) {
-        $item = Add-MenuItem $updates $modes[$m] ($settings.UpdateMode -eq $m) { $settings.UpdateMode = $this.Tag; Save-Settings }
-        $item.Tag = $m
-        # Only the exe versions can replace themselves; a cloned or unzipped copy is updated by hand.
-        if ($m -eq 'Auto' -and -not $exeInstall) { $item.IsEnabled = $false; $item.Header = "$($modes[$m]) (exe versions only)" }
-    }
-    [void]$updates.Items.Add((New-Object Windows.Controls.Separator))
-    $about = Add-MenuItem $updates "BotBar $version$(if ($portable) { ' (portable)' })" $false
-    $about.IsEnabled = $false
-    [void](Add-MenuItem $menu 'Report a bug' $false { Show-ReportWindow })
-    [void](Add-MenuItem $menu 'Start with Windows' (Test-Path $startupLink) {
+    if ($wsl) { Add-Toggle $agents 'Track WSL sessions' 'Wsl' }
+    Add-MenuLine $menu
+
+    [void](Add-MenuItem $menu 'Start with Windows' -icon Startup -kind Switch -checked (Test-Path $startupLink) -action {
         if (Test-Path $startupLink) { Remove-Item $startupLink }
         else {
             $link = (New-Object -ComObject WScript.Shell).CreateShortcut($startupLink)
@@ -2603,8 +2919,21 @@ function Build-Menu {
             $link.Save()
         }
     })
-    [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
-    [void](Add-MenuItem $menu 'Exit BotBar' $false { $window.Close() })
+    $updates = Add-MenuItem $menu 'Updates' -icon Updates -value $version
+    [void](Add-MenuItem $updates 'Check for updates now' { Start-UpdateCheck -Asked })
+    Add-MenuLine $updates
+    $modes = [ordered]@{ Auto = 'Install automatically'; Notify = 'Tell me when one is out'; Off = "Don't check" }
+    foreach ($m in $modes.Keys) {
+        $item = Add-MenuItem $updates $modes[$m] -kind Choice -checked ($settings.UpdateMode -eq $m) -action { $settings.UpdateMode = $this.Tag; Save-Settings }
+        $item.Tag = $m
+        # Only the exe versions can replace themselves; a cloned or unzipped copy is updated by hand.
+        if ($m -eq 'Auto' -and -not $exeInstall) { $item.IsEnabled = $false; $item.Header = "$($modes[$m]) (exe versions only)" }
+    }
+    Add-MenuLine $updates
+    [void](Add-MenuItem $updates "BotBar $version$(if ($portable) { ' (portable)' })" -kind Label)
+    [void](Add-MenuItem $menu 'Report a bug' { Show-ReportWindow } -icon Bug)
+    Add-MenuLine $menu
+    [void](Add-MenuItem $menu 'Exit BotBar' { $window.Close() } -icon Exit)
 }
 
 # Activating the window lets the menu notice clicks elsewhere and close itself.
@@ -2623,14 +2952,22 @@ $hover.Add_Tick({
     # A little slack around the notch so the small idle version is still easy to hit, but none past
     # the edge of the screen it is on, where the next one may be.
     $slack = 12
+    # Closed in the taskbar, only the taskbar itself counts and not what is just above it.
+    $above = if ($script:edge -eq 'BottomBarLeft' -and -not $detailsBox.Tag) { [math]::Min([double]$slack, $script:gap.Y) } else { $slack }
     $over = -not $script:hidden -and -not $pill.InCut($p, $slack) -and
             $p.X -ge $(if ($script:edge -like '*Left') { -$script:gap.X } else { -$slack }) -and
-            $p.Y -ge $(if ($script:edge -like 'Top*') { 0 } else { -$slack }) -and
+            $p.Y -ge $(if ($script:edge -like 'Top*') { 0 } else { -$above }) -and
             $p.X -lt $slot.ActualWidth + $(if ($script:edge -like '*Right') { 0 } else { $slack }) -and
             $p.Y -lt $slot.ActualHeight + $(if ($script:edge -like 'Bottom*') { $script:gap.Y } else { $slack })
     # Slipping off for a moment doesn't close it.
     $script:outside = if ($over) { 0 } else { $script:outside + 1 }
-    if ($over -ne [bool]$detailsBox.Tag -and ($over -or $script:outside -ge 4)) { Set-Open $details $over; Update-Look }
+    if (-not $over -and $script:outside -lt 4) { return }
+    # When it takes a click to open, hovering only brings the notch back if it has slid away.
+    $open = $over -and (-not $settings.ClickOpen -or $detailsBox.Tag)
+    if ($over -eq $script:near -and $open -eq [bool]$detailsBox.Tag) { return }
+    $script:near = $over
+    Set-Open $details $open
+    Update-Look
 })
 $window.Add_ContentRendered({ Set-Position; Initialize-Dragging; $hover.Start() })
 
