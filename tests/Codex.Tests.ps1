@@ -53,6 +53,14 @@ Describe 'CodexHook.ps1' {
         Assert-Equal 'idle' (Get-Status).status 'status after a late PostToolUse'
     }
 
+    It 'follows the new process when a session is resumed after a crash' {
+        $s = Get-Status; $s.pid = 4194300; $s.procStart = 133000000000000000
+        [IO.File]::WriteAllText($statusFile, ($s | ConvertTo-Json))
+        [void](Invoke-Hook @{ hook_event_name = 'UserPromptSubmit'; session_id = 'sess-1'; turn_id = 't2'; prompt = 'Go on' })
+        Assert-True ((Get-Status).pid -ne 4194300) 'the new process to be watched'
+        Assert-Equal 'busy' (Get-Status).status 'status'
+    }
+
     It 'removes the status file when the session ends' {
         [void](Invoke-Hook @{ hook_event_name = 'SessionEnd'; session_id = 'sess-1' })
         Assert-True (-not (Test-Path $statusFile)) 'the status file to be gone'
@@ -68,7 +76,7 @@ Describe 'Codex hooks in hooks.json' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
         . ([scriptblock]::Create((Get-BotBarCode -Function 'Test-OurHandler', 'Read-CodexHooks', 'Test-CodexHooks', 'Remove-OurHandlers',
-            'Save-CodexHooks', 'Install-CodexHooks', 'Uninstall-CodexHooks' -Variable 'codexEvents')))
+            'Save-CodexHooks', 'Install-CodexHooks', 'Uninstall-CodexHooks', 'Test-CodexHooksUnsafe' -Variable 'codexEvents')))
         $codexHome = New-TestFolder
         $codexHooksFile = Join-Path $codexHome 'hooks.json'
         $codexHookScript = Join-Path $codexHome 'botbar\codex-hook.ps1'
@@ -97,6 +105,21 @@ Describe 'Codex hooks in hooks.json' {
         Install-CodexHooks
         $cfg = Get-Content $codexHooksFile -Raw | ConvertFrom-Json
         Assert-Equal 1 @($cfg.hooks.UserPromptSubmit.hooks | Where-Object { Test-OurHandler $_ }).Count 'BotBar handlers for UserPromptSubmit'
+    }
+
+    It 'runs PowerShell by its full path, and spots hooks from older versions that do not' {
+        Assert-True (-not (Test-CodexHooksUnsafe)) 'new hooks to be safe'
+        foreach ($h in (Get-Content $codexHooksFile -Raw | ConvertFrom-Json).hooks.Stop.hooks | Where-Object { Test-OurHandler $_ }) {
+            Assert-True ($h.command -like "$env:windir\System32\*") "a full path, got: $($h.command)"
+        }
+        $safe = [IO.File]::ReadAllText($codexHooksFile)
+        $old = $safe -replace ([regex]::Escape(("$env:windir\System32\WindowsPowerShell\v1.0\" -replace '\\', '\\'))), ''
+        Assert-True ($old -ne $safe) 'the path to be found in the file'
+        [IO.File]::WriteAllText($codexHooksFile, $old)
+        Assert-True (Test-CodexHooksUnsafe) 'old hooks to be spotted'
+        Install-CodexHooks
+        Assert-True (-not (Test-CodexHooksUnsafe)) 'them to be replaced'
+        Assert-True ([IO.File]::ReadAllText($codexHooksFile) -like '*notify-me.exe*') 'your hooks to be kept'
     }
 
     It 'takes only its own handlers out again' {

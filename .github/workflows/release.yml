@@ -16,6 +16,7 @@ on:
     tags:
       - 'v*'
 
+# Actions are pinned to a commit, so that a changed tag can't bring other code into a release.
 permissions:
   contents: read
 
@@ -27,7 +28,9 @@ jobs:
   test:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Check the tag matches the version in BotBar.ps1
         shell: powershell
@@ -59,7 +62,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Inno Setup
         shell: powershell
@@ -87,7 +92,7 @@ jobs:
         run: .\winget\New-WingetManifest.ps1 -Version ($env:TAG -replace '^v') -InstallerPath dist\BotBar-Setup.exe -OutDir winget-manifests
 
       - name: Keep the winget manifests with the run
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: winget-manifests-${{ github.ref_name }}
           path: winget-manifests

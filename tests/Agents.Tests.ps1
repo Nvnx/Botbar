@@ -3,7 +3,7 @@
 Describe 'Status files from other agents' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
-        . ([scriptblock]::Create((Get-BotBarCode -Function 'Read-SessionFile', 'Test-SessionAlive', 'ConvertFrom-AgentStatus', 'ConvertTo-Session', 'Get-Sessions')))
+        . ([scriptblock]::Create((Get-BotBarCode -Function 'Read-SessionFile', 'Test-SessionAlive', 'Get-Line', 'ConvertFrom-AgentStatus', 'ConvertTo-Session', 'Get-Sessions')))
         $agentSessionDir = New-TestFolder
         $sessionDir = Join-Path $agentSessionDir 'none'
         $codexSessionDir = $sessionDir
@@ -40,7 +40,7 @@ Describe 'Status files from other agents' {
         $s = @(Read-Agent "{`"tool`":`"Aider`",`"pid`":$PID,`"status`":`"busy`"}")
         Assert-Equal 1 $s.Count 'sessions'
         Assert-Equal 'busy' $s[0].State 'the state'
-        Assert-Equal 'Aiderfile-1' $s[0].Id 'an id from the file name'
+        Assert-Equal "Aiderfile-1:$PID" $s[0].Id 'an id from the file name'
         Assert-Equal 'now' $s[0].Age 'the age, from when the file was written'
     }
 
@@ -109,6 +109,13 @@ Describe 'GeminiHook.ps1' {
         Assert-True (-not (Get-Status).waitingFor) 'the reason to be cleared'
         Invoke-Hook @{ hook_event_name = 'AfterAgent'; session_id = 'sess-1' }
         Assert-Equal 'idle' (Get-Status).status 'status after the turn'
+    }
+
+    It 'follows the new process when a session is resumed after a crash' {
+        $s = Get-Status; $s.pid = 4194300; $s.procStart = '133000000000000000'
+        [IO.File]::WriteAllText($statusFile, ($s | ConvertTo-Json))
+        Invoke-Hook @{ hook_event_name = 'BeforeAgent'; session_id = 'sess-1'; prompt = 'Go on' }
+        Assert-True ((Get-Status).pid -ne 4194300) 'the new process to be watched'
     }
 
     It 'removes the status file when the session ends' {

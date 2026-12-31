@@ -42,7 +42,7 @@ Describe 'Update check' {
 Describe 'Reading a session' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
-        . ([scriptblock]::Create((Get-BotBarCode -Function 'ConvertTo-Session')))
+        . ([scriptblock]::Create((Get-BotBarCode -Function 'Get-Line', 'ConvertTo-Session')))
         $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         function New-Json([hashtable]$fields) {
             $j = @{ pid = 100; sessionId = 's1'; cwd = 'C:\work\proj'; startedAt = $now; statusUpdatedAt = $now; status = 'busy' }
@@ -77,6 +77,22 @@ Describe 'Reading a session' {
         }
     }
 
+    It 'keeps two processes on the same session apart' {
+        $a = ConvertTo-Session (New-Json @{ pid = 100 }) $now; $b = ConvertTo-Session (New-Json @{ pid = 101 }) $now
+        Assert-True ($a.Id -ne $b.Id) 'different ids, or each would seem to change state on every refresh'
+    }
+
+    It 'copes with wrong values' {
+        foreach ($time in 'soon', 9e30, -5, ($now + 90000000), $null, @(1, 2)) {
+            $s = ConvertTo-Session (New-Json @{ statusUpdatedAt = $time; startedAt = $null }) $now
+            Assert-Equal $now $s.Since "the time for '$time'"
+            Assert-Equal 'now' $s.Age "the age for '$time'"
+        }
+        $s = ConvertTo-Session (New-Json @{ name = "one`ntwo" + ('x' * 5000); waitingFor = 7; status = 'waiting' }) $now
+        Assert-True ($s.Name.Length -eq 260 -and $s.Name.StartsWith('one twox')) 'one short line for the name'
+        Assert-True ($s.Reason -is [string]) 'the reason to be text'
+    }
+
     It 'keeps WSL sessions apart from Windows ones with the same id' {
         $win = ConvertTo-Session (New-Json @{}) $now
         $wsl = ConvertTo-Session (New-Json @{}) $now 'Ubuntu'
@@ -90,7 +106,7 @@ Describe 'Reading a session' {
 Describe 'Session files and process checks' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
-        . ([scriptblock]::Create((Get-BotBarCode -Function 'Read-SessionFile', 'Test-SessionAlive', 'ConvertTo-Session', 'Get-Sessions')))
+        . ([scriptblock]::Create((Get-BotBarCode -Function 'Read-SessionFile', 'Test-SessionAlive', 'Get-Line', 'ConvertTo-Session', 'Get-Sessions')))
         $sessionDir = New-TestFolder
         $codexSessionDir = New-TestFolder
         $agentSessionDir = Join-Path $codexSessionDir 'none'   # tested in Agents.Tests.ps1
@@ -168,14 +184,20 @@ Describe 'Session files and process checks' {
         Assert-Equal $at (Get-BotBarState alive)[$myKey].At.Ticks 'the time of the last check, unchanged'
     }
 
+    It 'takes an unusable pid for a process that is gone' {
+        foreach ($bad in 'abc', 99999999999, -1, @(1, 2)) {
+            Assert-True (-not (Test-SessionAlive ([pscustomobject]@{ pid = $bad }) "bad $bad")) "no process for '$bad'"
+        }
+    }
+
     It 'drops a session at the next check once its process is gone' {
         # Pretend this process's last check found it alive 8 seconds ago, but give its file a dead PID.
         Write-SessionFile $sessionDir 'live' $deadPid $null 'busy'
         $null = @(Get-Sessions)
         $key = "$deadPid|"
-        (Get-BotBarState alive)[$key] = @{ Alive = $true; At = (Get-Date) }
+        (Get-BotBarState alive)[$key] = @{ Alive = $true; At = [datetime]::UtcNow }
         Assert-True (@(Get-Sessions | Where-Object Name -eq 'live')) 'still listed while the check is fresh'
-        (Get-BotBarState alive)[$key].At = (Get-Date).AddSeconds(-8)
+        (Get-BotBarState alive)[$key].At = [datetime]::UtcNow.AddSeconds(-8)
         Assert-True (-not @(Get-Sessions | Where-Object Name -eq 'live')) 'gone after the next check'
     }
 
@@ -190,7 +212,7 @@ Describe 'Session files and process checks' {
 Describe 'WSL sessions' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
-        . ([scriptblock]::Create((Get-BotBarCode -Function 'Read-SessionFile', 'Test-SessionAlive', 'ConvertTo-Session', 'Get-Sessions', 'Receive-WslPoll' -Variable 'wslPoll')))
+        . ([scriptblock]::Create((Get-BotBarCode -Function 'Read-SessionFile', 'Test-SessionAlive', 'Get-Line', 'ConvertTo-Session', 'Get-Sessions', 'Receive-WslPoll' -Variable 'wslPoll')))
         $sessionDir = New-TestFolder
         $codexSessionDir = $sessionDir
         $agentSessionDir = $sessionDir
@@ -293,5 +315,42 @@ Describe 'Bug reports' {
             Assert-True ($out -notmatch [regex]::Escape($secret)) "'$secret' to be hidden in: $out"
         }
         Assert-True ($out -match '<profile>') 'the profile folder to be replaced with <profile>'
+    }
+}
+
+Describe 'Settings file' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+        . ([scriptblock]::Create((Get-BotBarCode -Function 'Import-Settings', 'Save-Settings')))
+        $base = New-TestFolder
+        $folder = Join-Path $base 'Tools [new]'   # brackets are wildcards to PowerShell
+        [void][IO.Directory]::CreateDirectory($folder)
+        $settingsPath = Join-Path $folder 'BotBar.settings.json'
+    }
+    AfterAll { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
+
+    It 'takes over good values and leaves out those of the wrong kind' {
+        $settings = @{ Offset = 0.5; Snap = $false; Edge = 'Top'; Volume = 50; HideAfterMinutes = 5; Sound = $true }
+        Import-Settings ('{"Offset":1,"Snap":"no","Edge":7,"Volume":true,"HideAfterMinutes":"soon","Sound":false,"Other":1}' | ConvertFrom-Json)
+        Assert-Equal 1 $settings.Offset 'a whole number for a decimal'
+        Assert-Equal $false $settings.Snap 'a switch given text'
+        Assert-Equal 'Top' $settings.Edge 'text given a number'
+        Assert-Equal 50 $settings.Volume 'a number given true'
+        Assert-Equal 5 $settings.HideAfterMinutes 'a number given text'
+        Assert-Equal $false $settings.Sound 'a switch'
+        Assert-True (-not $settings.ContainsKey('Other')) 'unknown settings to be left out'
+        Import-Settings $null
+        Assert-Equal 1 $settings.Offset 'the value after an empty file'
+    }
+
+    It 'saves in any folder, over an earlier file, and reads back the same' {
+        $settings = @{ Volume = 30; Edge = 'Left' }
+        Save-Settings
+        $settings.Volume = 80
+        Save-Settings
+        $settings.Volume = 0
+        Import-Settings (Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json)
+        Assert-Equal 80 $settings.Volume 'the saved volume'
+        Assert-Equal 1 @([IO.Directory]::GetFiles($folder)).Count 'files left in the folder'
     }
 }

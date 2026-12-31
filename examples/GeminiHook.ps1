@@ -21,7 +21,13 @@ $now  = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 
 try {
     $s = $null
-    if (Test-Path $path) { try { $s = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
+    if (Test-Path -LiteralPath $path) { try { $s = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
+    # Left behind by a Gemini CLI that was closed without ending the session, which is now resumed.
+    if ($s -and $hook.hook_event_name -eq 'BeforeAgent') {
+        $p = Get-Process -Id $s.pid -ErrorAction SilentlyContinue
+        $same = try { $p -and "$($p.StartTime.ToFileTimeUtc())" -eq "$($s.procStart)" } catch { [bool]$p }
+        if (-not $same) { $s = $null }
+    }
 
     # 1. Turn the agent's event into a status: busy, waiting or idle.
     $status = $null; $waitingFor = $null
@@ -30,7 +36,7 @@ try {
         'Notification' { if ($hook.notification_type -eq 'ToolPermission') { $status = 'waiting'; $waitingFor = 'approval' } }
         'AfterTool'    { if ($s.status -eq 'waiting') { $status = 'busy' } }   # you approved it
         'AfterAgent'   { $status = 'idle' }                       # the turn is over
-        'SessionEnd'   { Remove-Item $path -ErrorAction SilentlyContinue }
+        'SessionEnd'   { Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue }
     }
     if (-not $status) { Exit-Hook }
 
@@ -64,6 +70,6 @@ try {
     New-Item -ItemType Directory -Force $dir | Out-Null
     $tmp = "$path.$PID.tmp"
     [IO.File]::WriteAllText($tmp, ($s | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false))
-    Move-Item -Force $tmp $path
+    Move-Item -Force -LiteralPath $tmp $path
 } catch {}
 Exit-Hook

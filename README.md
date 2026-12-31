@@ -40,15 +40,25 @@ When a session finishes or needs you, the notch drops down and plays a short chi
 
 **Drag** the notch along the top of any monitor to move it. Right-click it and turn on **Layout > Snap to sides and corners** to drop it on the left or right side or in any corner too, where it bends round the corner (over the taskbar at the bottom): an outline shows where it will land.
 
+![The notch bent round the top left corner of the screen](screenshots/closeup-corner.png)
+
 Turn on **Layout > Keep in the taskbar** to have it as a small pill at the left end of the taskbar instead, with the list opening upwards. It comes out of the corner of the screen; turn off **Layout > Tuck into the corner** to have it float beside it. Dragging then moves it to the taskbar of another monitor. It suits a taskbar with centred icons and no widgets button, which leaves that end free.
 
+![The notch in the taskbar, closed and with its list open](screenshots/closeup-taskbar.png)
+
 **Right-click** it for the rest: locking its position, compact one-line rows, hiding finished sessions, what it does when idle or under fullscreen apps, sounds and their volume (all under **Behavior**), Claude Code, Codex and WSL tracking, updates and **Report a bug**.
+
+![The right-click menu with its Behavior options](screenshots/closeup-menu.png)
+
+This is the list with **Layout > Compact** on:
 
 ![One-line rows](screenshots/closeup-oneline.png)
 
 ## Codex
 
 Right-click the notch and turn on **Agents > Track Codex sessions**. BotBar adds a small hook to Codex, leaving your own hooks alone. Then trust it: run `/hooks` in the Codex CLI, or go to **Settings > Hooks** in the Codex app. Sessions appear once you send them a prompt.
+
+Updating from 1.1.1 or older replaces that hook with a safer one, so Codex asks you to trust it again. Until you do, Codex sessions don't show up.
 
 ## WSL
 
@@ -69,3 +79,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\Invoke-Tests.ps1
 ```
 
 `.\exe\build-exe.ps1` builds both downloads into `dist` (the setup needs Inno Setup 6).
+
+## License
+
+[PolyForm Noncommercial 1.0.0](LICENSE.md): you can use, change and share BotBar for free for any noncommercial purpose. Commercial use, such as using it for work at a for-profit company, needs separate permission.

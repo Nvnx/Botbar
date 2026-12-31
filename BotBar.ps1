@@ -3,6 +3,9 @@
 # the ones CodexHook.ps1 writes for Codex once "Track Codex sessions" is ticked, plus any that other
 # agents' hooks put in ~/.botbar/sessions (the format is in docs/other-agents.md).
 # Hover to expand, click a session to open it (desktop app) or focus its terminal (CLI), drag to move, right-click for settings.
+#
+# Required Notice: Copyright 2026 Nvnx (https://github.com/Nvnx/Botbar)
+# License: PolyForm Noncommercial 1.0.0, https://polyformproject.org/licenses/noncommercial/1.0.0
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type -TypeDefinition @'
@@ -43,7 +46,8 @@ namespace BotBar {
         // True when a taskbar is in front of this window.
         public static bool UnderTaskbar(IntPtr hWnd) {
             var name = new StringBuilder(64);
-            for (IntPtr h = GetWindow(hWnd, 3); h != IntPtr.Zero; h = GetWindow(h, 3)) {   // GW_HWNDPREV
+            int left = 5000;   // windows can change places meanwhile, so the walk needn't end by itself
+            for (IntPtr h = GetWindow(hWnd, 3); h != IntPtr.Zero && left-- > 0; h = GetWindow(h, 3)) {   // GW_HWNDPREV
                 if (!IsWindowVisible(h)) continue;
                 GetClassName(h, name, 64);
                 string c = name.ToString();
@@ -488,7 +492,8 @@ namespace BotBar {
             last = now;
             frames++;
             if (held) {
-                GetCursorPos(out cursor);
+                POINT p;
+                if (GetCursorPos(out p)) cursor = p;   // fails while the PC is locked or asks for admin rights
                 if (!ButtonDown()) { held = false; if (Dropped != null) Dropped(this, EventArgs.Empty); }
             }
             // A window's contents show a frame or two after they change, hence the short waits.
@@ -559,12 +564,13 @@ $order  = 'waiting', 'busy', 'done'
 $colors = @{ waiting = '#FFB020'; busy = '#4DA3FF'; done = '#3DDC84'; seen = '#5E9C7A' }
 $alertSeconds = 6
 $maxDots = 8          # above this many sessions the notch shows counts instead of one dot each
+$maxAlerts = 8        # the most sessions an alert lists, so that it fits on any screen
 $windowWidth = 520
 $windowHeight = 900   # less on a screen shorter than this
 
 # --- Settings (changed from the right-click menu, saved next to the script) ---
 $settingsPath = Join-Path $PSScriptRoot 'BotBar.settings.json'
-$startupLink  = Join-Path ([Environment]::GetFolderPath('Startup')) 'BotBar.lnk'
+$startupLink  = Join-Path ([Environment]::GetFolderPath('Startup', 'Create')) 'BotBar.lnk'
 $settings = @{
     Monitor = ''; Position = 'Center'; Offset = 0.5; Locked = $false
     Snap = $false           # dragging can also put the notch on a side or in a corner
@@ -580,13 +586,26 @@ $settings = @{
     Claude = $true          # show Claude Code sessions running in Windows
     Wsl = $true             # also show Claude Code sessions running inside WSL distros
 }
-if (Test-Path $settingsPath) {
-    try {
-        $saved = Get-Content $settingsPath -Raw | ConvertFrom-Json
-        foreach ($k in @($settings.Keys)) { if ($null -ne $saved.$k) { $settings[$k] = $saved.$k } }
-    } catch {}
+# Takes over the saved settings, leaving out any value of the wrong kind, such as text for a number.
+function Import-Settings($saved) {
+    foreach ($k in @($settings.Keys)) {
+        $value = $saved.$k
+        $right = if ($settings[$k] -is [string]) { $value -is [string] }
+                 elseif ($settings[$k] -is [bool]) { $value -is [bool] }
+                 else { $value -is [ValueType] -and $value -isnot [bool] }
+        if ($right) { $settings[$k] = $value }
+    }
 }
-function Save-Settings { $settings | ConvertTo-Json | Set-Content $settingsPath -Encoding utf8 }
+if (Test-Path -LiteralPath $settingsPath) {
+    try { Import-Settings (Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch {}
+}
+# Written to a second file that then takes its place, so a crash or power cut can't leave half a file.
+function Save-Settings {
+    try {
+        [IO.File]::WriteAllText("$settingsPath.tmp", ($settings | ConvertTo-Json), (New-Object Text.UTF8Encoding $true))
+        Move-Item -LiteralPath "$settingsPath.tmp" $settingsPath -Force -ErrorAction Stop
+    } catch { Write-ErrorLog "Settings not saved: $($_.Exception.Message)" }
+}
 
 # How much to turn the sounds up for a volume of 0 to 100: not at all at 50, 4 times at 100.
 function Get-Gain($volume) { [math]::Pow([math]::Max(0.0, [math]::Min(100.0, [double]$volume)) / 50, 2) }
@@ -600,7 +619,6 @@ function Update-Sounds {
     $players.waiting = New-Object System.Media.SoundPlayer ([BotBar.Synth]::Chime([double[]](1318.51, 1046.50), [double[]](0, 0.24), 0.42, 1.4, 0.055 * $gain))
     foreach ($p in $players.Values) { try { $p.Load() } catch {} }
 }
-if ($settings.Volume -isnot [ValueType]) { $settings.Volume = 50 }
 Update-Sounds
 
 # Errors BotBar runs into go in BotBar.log, next to the settings. A bug report sends the end of it.
@@ -608,7 +626,7 @@ $errorLogPath = Join-Path $PSScriptRoot 'BotBar.log'
 function Write-ErrorLog([string]$text) {
     try {
         # Kept small: past 256 KB only the newest part is kept
-        if ((Test-Path $errorLogPath) -and (Get-Item $errorLogPath).Length -gt 256KB) {
+        if ((Test-Path -LiteralPath $errorLogPath) -and (Get-Item -LiteralPath $errorLogPath).Length -gt 256KB) {
             $old = [IO.File]::ReadAllText($errorLogPath)
             [IO.File]::WriteAllText($errorLogPath, $old.Substring([math]::Max(0, $old.Length - 64000)))
         }
@@ -737,11 +755,12 @@ function Read-SessionFile($f) {
 # Whether the process that owns a session file is still running. Looked up at most every
 # $aliveSeconds per process, so a closed session can linger that long before it disappears.
 function Test-SessionAlive($j, $key) {
-    $now = Get-Date
+    $now = [datetime]::UtcNow   # local time jumps an hour twice a year
     $cached = $script:alive[$key]
     if ($cached -and ($now - $cached.At).TotalSeconds -lt $aliveSeconds) { return $cached.Alive }
     $ok = $false
-    $proc = Get-Process -Id $j.pid -ErrorAction SilentlyContinue
+    $id = $j.pid -as [int]
+    $proc = if ($id -gt 0) { Get-Process -Id $id -ErrorAction SilentlyContinue }
     if ($proc) {
         $ok = $true
         # A crashed session can leave its file behind, and Windows may hand its PID to another
@@ -757,6 +776,12 @@ function Test-SessionAlive($j, $key) {
     $ok
 }
 
+# A value from a status file as one line of text of a sensible length.
+function Get-Line($value) {
+    $t = ("$value" -replace '[\s\x00-\x1F]+', ' ').Trim()
+    $t.Substring(0, [math]::Min(260, $t.Length))
+}
+
 # A status file from ~/.botbar/sessions, checked and tidied into the fields BotBar uses, or nothing if
 # it can't be shown. Anyone's hook can write these, so a wrong value must never break the notch.
 function ConvertFrom-AgentStatus($j, $file, $now) {
@@ -764,8 +789,8 @@ function ConvertFrom-AgentStatus($j, $file, $now) {
     if (-not [int]::TryParse("$($j.pid)", [ref]$procId) -or $procId -le 0) { return }
     $text = @{}
     foreach ($k in 'tool', 'sessionId', 'status', 'waitingFor', 'name', 'cwd', 'procStart') {
-        $t = ("$($j.$k)" -replace '[\s\x00-\x1F]+', ' ').Trim()
-        $text[$k] = if ($t) { $t.Substring(0, [math]::Min(260, $t.Length)) } else { $null }
+        $t = Get-Line $j.$k
+        $text[$k] = if ($t) { $t } else { $null }
     }
     if (-not $text.tool) { return }
     # Without a usable time (missing, not milliseconds, or in the future) the file's own is used.
@@ -791,30 +816,34 @@ function ConvertTo-Session($j, $now, $distro) {
         default   { 'done' }
     }
 
-    $since = if ($j.statusUpdatedAt) { $j.statusUpdatedAt } else { $j.startedAt }
+    # Without a usable time, or with one in the future, it counts as just changed.
+    $since = $j.statusUpdatedAt -as [long]
+    if (-not $since) { $since = $j.startedAt -as [long] }
+    if (-not $since -or $since -lt 0 -or $since -gt $now) { $since = $now }
     $mins  = [math]::Max(0, [math]::Floor(($now - $since) / 60000))
     $age   = if ($mins -lt 1) { 'now' } elseif ($mins -lt 60) { "${mins}m" }
              elseif ($mins -lt 1440) { '{0}h' -f [math]::Floor($mins / 60) }
              else { '{0}d' -f [math]::Floor($mins / 1440) }
 
     # Split on either slash: WSL sessions have Linux paths.
-    $folder = if ($j.cwd) { @("$($j.cwd)".TrimEnd('\', '/') -split '[\\/]')[-1] } else { '' }
-    $id = if ($j.sessionId) { "$($j.tool)$($j.sessionId)" } else { "$($j.pid)" }
+    $folder = if ($j.cwd) { Get-Line @("$($j.cwd)".TrimEnd('\', '/') -split '[\\/]')[-1] } else { '' }
+    # With its process: the same session can be open in two terminals, each with a state of its own.
+    $id = "$($j.tool)$($j.sessionId):$($j.pid)"
     [pscustomobject]@{
         Id     = if ($distro) { "wsl:${distro}:$id" } else { $id }
         Tool   = if ($j.tool -eq 'codex') { 'Codex' } elseif ($distro) { "Claude Code in WSL ($distro)" }
                  elseif ($j.tool) { "$($j.tool)" } else { 'Claude Code' }
         State  = $state
-        Reason = $j.waitingFor
-        Name   = if ($j.name) { $j.name } else { $folder }
+        Reason = Get-Line $j.waitingFor
+        Name   = if ($j.name) { Get-Line $j.name } else { $folder }
         Folder = $folder
         Age    = $age
         Since  = $since
         Unseen = $false    # finished since you last looked at it
         Took   = $null     # how long the turn that just finished ran
         # Desktop-app sessions can be opened with a deep link; terminal sessions cannot.
-        Url    = if ($j.hostSessionId -match '^local_[A-Za-z0-9-]+$') { "claude://claude.ai/epitaxy/$($j.hostSessionId)" } else { $null }
-        Pid    = [int]$j.pid
+        Url    = if ($j.hostSessionId -match '^local_[A-Za-z0-9-]+\z') { "claude://claude.ai/epitaxy/$($j.hostSessionId)" } else { $null }
+        Pid    = $j.pid -as [int]
         Distro = $distro   # the WSL distro it runs in; its Pid is then a Linux one
     }
 }
@@ -824,7 +853,7 @@ function Get-Sessions {
     $seenFiles = @{}; $seenProcs = @{}
     foreach ($dir in $sessionDir, $codexSessionDir, $agentSessionDir) {
         if ($dir -eq $sessionDir -and -not $settings.Claude) { continue }
-        foreach ($f in Get-ChildItem $dir -Filter *.json -ErrorAction SilentlyContinue) {
+        foreach ($f in Get-ChildItem -LiteralPath $dir -Filter *.json -ErrorAction SilentlyContinue) {
             $seenFiles[$f.FullName] = $true
             $j = Read-SessionFile $f
             if ($j -and $dir -eq $agentSessionDir) { $j = ConvertFrom-AgentStatus $j $f $now }
@@ -924,8 +953,8 @@ done
 }
 
 function Start-WslPoll {
-    if ($script:wslJob -or -not $settings.Wsl -or (Get-Date) -lt $script:wslNext) { return }
-    if (-not (Test-WslInstalled)) { $script:wslFiles = @(); $script:wslNext = (Get-Date).AddMinutes(1); return }
+    if ($script:wslJob -or -not $settings.Wsl -or [datetime]::UtcNow -lt $script:wslNext) { return }
+    if (-not (Test-WslInstalled)) { $script:wslFiles = @(); $script:wslNext = [datetime]::UtcNow.AddMinutes(1); return }
     $ps = [powershell]::Create()
     [void]$ps.AddScript($wslPoll).AddArgument($wslExe).AddArgument($env:BOTBAR_WSL_SESSIONS)
     $script:wslJob = @{ Ps = $ps; Handle = $ps.BeginInvoke() }
@@ -935,7 +964,7 @@ function Receive-WslPoll {
     $j = $script:wslJob
     if (-not $j -or -not $j.Handle.IsCompleted) { return }
     $script:wslJob = $null
-    $script:wslNext = (Get-Date).AddSeconds($wslSeconds)
+    $script:wslNext = [datetime]::UtcNow.AddSeconds($wslSeconds)
     $result = $null
     try { $result = @($j.Ps.EndInvoke($j.Handle))[0] }
     catch {
@@ -1089,8 +1118,8 @@ $codexEvents = 'UserPromptSubmit', 'PermissionRequest', 'PostToolUse', 'Stop', '
 function Test-OurHandler($h) { "$($h.command)" -like '*botbar\codex-hook.ps1*' }
 
 function Read-CodexHooks {
-    if (-not (Test-Path $codexHooksFile)) { return [pscustomobject]@{ hooks = [pscustomobject]@{} } }
-    $cfg = Get-Content $codexHooksFile -Raw -Encoding UTF8 | ConvertFrom-Json   # throws on a broken file: leave it alone
+    if (-not (Test-Path -LiteralPath $codexHooksFile)) { return [pscustomobject]@{ hooks = [pscustomobject]@{} } }
+    $cfg = Get-Content -LiteralPath $codexHooksFile -Raw -Encoding UTF8 | ConvertFrom-Json   # throws on a broken file: leave it alone
     if (-not $cfg) { $cfg = [pscustomobject]@{} }
     if (-not $cfg.hooks) { $cfg | Add-Member -Force hooks ([pscustomobject]@{}) }
     $cfg
@@ -1100,7 +1129,7 @@ function Test-CodexHooks {
     try {
         $cfg = Read-CodexHooks
         foreach ($e in $codexEvents) { if (-not @($cfg.hooks.$e | ForEach-Object { $_.hooks } | Where-Object { Test-OurHandler $_ })) { return $false } }
-        (Test-Path $codexHookScript)
+        (Test-Path -LiteralPath $codexHookScript)
     } catch { $false }
 }
 
@@ -1118,7 +1147,7 @@ function Remove-OurHandlers($cfg) {
 function Save-CodexHooks($cfg) {
     New-Item -ItemType Directory -Force $codexHome | Out-Null
     $backup = "$codexHooksFile.botbar-backup"
-    if ((Test-Path $codexHooksFile) -and -not (Test-Path $backup)) { Copy-Item $codexHooksFile $backup }
+    if ((Test-Path -LiteralPath $codexHooksFile) -and -not (Test-Path -LiteralPath $backup)) { Copy-Item -LiteralPath $codexHooksFile $backup }
     [IO.File]::WriteAllText($codexHooksFile, ($cfg | ConvertTo-Json -Depth 20), (New-Object Text.UTF8Encoding $false))
 }
 
@@ -1126,18 +1155,28 @@ function Save-CodexHooks($cfg) {
 # BotBar itself runs from. Only rewrites it when it changed.
 function Copy-CodexHookScript {
     $src = Join-Path $PSScriptRoot 'CodexHook.ps1'
-    if (-not (Test-Path $src)) { return }
+    if (-not (Test-Path -LiteralPath $src)) { return }
     $new = [IO.File]::ReadAllText($src)
-    if ((Test-Path $codexHookScript) -and [IO.File]::ReadAllText($codexHookScript) -eq $new) { return }
+    if ((Test-Path -LiteralPath $codexHookScript) -and [IO.File]::ReadAllText($codexHookScript) -eq $new) { return }
     New-Item -ItemType Directory -Force (Split-Path $codexHookScript) | Out-Null
     [IO.File]::WriteAllText($codexHookScript, $new, (New-Object Text.UTF8Encoding $true))
+}
+
+# Codex runs hooks through cmd in the project's folder, where cmd looks for programs first. So
+# PowerShell goes by its full path: a project could otherwise bring a powershell.exe of its own.
+# Versions up to 1.1.1 left the path out.
+function Test-CodexHooksUnsafe {
+    try {
+        $ours = @((Read-CodexHooks).hooks.PSObject.Properties | ForEach-Object { $_.Value } | ForEach-Object { $_.hooks } | Where-Object { Test-OurHandler $_ })
+        [bool]@($ours | Where-Object { $_.command -like 'powershell*' })
+    } catch { $false }
 }
 
 function Install-CodexHooks {
     Copy-CodexHookScript
     $cfg = Read-CodexHooks
     Remove-OurHandlers $cfg
-    $command = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $codexHookScript
+    $command = '{0}\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{1}"' -f $env:windir, $codexHookScript
     foreach ($e in $codexEvents) {
         $handler = [ordered]@{ type = 'command'; command = $command; timeout = $(if ($e -in 'SessionEnd', 'Interrupt') { 3 } else { 10 }) }
         # After an approval the session goes back to busy; that runs in the background so tool calls aren't slowed.
@@ -1152,7 +1191,7 @@ function Uninstall-CodexHooks {
     $cfg = Read-CodexHooks
     Remove-OurHandlers $cfg
     Save-CodexHooks $cfg
-    Remove-Item $codexSessionDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $codexSessionDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # BotBar's uninstaller runs "BotBar.ps1 -Uninstall": take BotBar's hooks back out of Codex and stop.
@@ -1162,13 +1201,20 @@ if ($args -contains '-Uninstall') {
         $ours = @($cfg.hooks.PSObject.Properties | ForEach-Object { $_.Value } | ForEach-Object { $_.hooks } | Where-Object { Test-OurHandler $_ })
         if ($ours) { Uninstall-CodexHooks }
     } catch {}
-    Remove-Item (Split-Path $codexHookScript) -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Split-Path $codexHookScript) -Recurse -Force -ErrorAction SilentlyContinue
     $mutex.ReleaseMutex()
     exit
 }
 
 # Keep the installed copy of the hook script current when a newer BotBar runs.
-if (Test-CodexHooks) { try { Copy-CodexHookScript } catch {} }
+$codexTrust = 'Codex asks you to trust new hooks before they run: open Codex and run /hooks (or Settings > Hooks in the app) and trust the BotBar ones. Sessions then show up once you send a prompt.'
+$script:hooksReplaced = $false
+if (Test-CodexHooks) {
+    try {
+        Copy-CodexHookScript
+        if (Test-CodexHooksUnsafe) { Install-CodexHooks; $script:hooksReplaced = $true }
+    } catch { Write-ErrorLog "Codex hooks not updated: $($_.Exception.Message)" }
+}
 
 # --- Updates: compares against the latest GitHub release and can install it ---
 # BOTBAR_RELEASE_API points the checker somewhere else, for testing with a fake release.
@@ -1178,7 +1224,7 @@ $installDir  = Join-Path $env:LOCALAPPDATA 'Programs\BotBar'
 # BotBar-Portable.exe says where it is. Clear it so programs BotBar opens don't inherit it.
 $portableExe = $env:BOTBAR_PORTABLE_EXE
 $env:BOTBAR_PORTABLE_EXE = $null
-$portable    = [bool]($portableExe -and (Test-Path $portableExe) -and $PSScriptRoot -eq (Join-Path (Split-Path $portableExe) 'BotBar-data'))
+$portable    = [bool]($portableExe -and (Test-Path -LiteralPath $portableExe) -and $PSScriptRoot -eq (Join-Path (Split-Path -LiteralPath $portableExe) 'BotBar-data'))
 # What updates this copy: the portable exe replaces itself, and a copy BotBar-Setup.exe installed
 # (it leaves its uninstaller there) runs the new setup. A git clone or unzipped folder has
 # neither, so you update it yourself.
@@ -1241,7 +1287,10 @@ function Install-Update {
         param($url, $out, $agent)
         $ErrorActionPreference = 'Stop'
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest $url -OutFile $out -UseBasicParsing -TimeoutSec 120 -Headers @{ 'User-Agent' = $agent }
+        # Not Invoke-WebRequest, which can't save to a folder with [ or ] in its name
+        $web = New-Object Net.WebClient
+        $web.Headers['User-Agent'] = $agent
+        try { $web.DownloadFile($url, $out) } finally { $web.Dispose() }
     } @($u.Url, $script:download, "BotBar/$version")
 }
 
@@ -1298,12 +1347,12 @@ function Complete-Download($failure) {
         elseif ($script:update.Digest -notmatch '^sha256:([0-9a-fA-F]{64})$') {
             $problem = "the release has no published checksum to check it against"
         }
-        elseif ((Get-FileHash $file -Algorithm SHA256).Hash -ne $Matches[1].ToUpper()) {
+        elseif ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $Matches[1].ToUpper()) {
             $problem = "the download doesn't match its published checksum"
         }
     }
     if ($problem) {
-        Remove-Item $file -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
         $script:installing = $false
         $script:update.Failed = $true     # don't keep retrying an automatic install of a bad release
         Write-ErrorLog "Update to $($script:update.Version) failed: $problem"
@@ -1317,9 +1366,9 @@ function Complete-Download($failure) {
         $window.Close()
         return
     }
-    try { Move-Item -Force $file $selfExe }
+    try { Move-Item -Force -LiteralPath $file $selfExe -ErrorAction Stop }
     catch {
-        Remove-Item $file -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
         $script:installing = $false
         $script:update.Failed = $true
         Write-ErrorLog "Update to $($script:update.Version) couldn't replace the exe: $($_.Exception.Message)"
@@ -1336,7 +1385,8 @@ function Update-Updates {
     Receive-Background
     if ($settings.UpdateMode -eq 'Off') { return }
     $last = try { [datetime]::Parse($settings.LastUpdateCheck) } catch { [datetime]::MinValue }
-    if (-not $script:job -and ((Get-Date) - $last).TotalHours -ge 24) { Start-UpdateCheck }
+    $hours = ((Get-Date) - $last).TotalHours
+    if (-not $script:job -and ($hours -ge 24 -or $hours -lt 0)) { Start-UpdateCheck }   # below 0: the clock was wrong before
     if ($settings.UpdateMode -eq 'Auto' -and $exeInstall -and $script:update -and -not $script:update.Failed -and
         $script:update.Digest -match '^sha256:[0-9a-fA-F]{64}$' -and
         $script:active -eq 0 -and -not $script:alerts -and -not $menu.IsOpen) { Install-Update }
@@ -1559,6 +1609,7 @@ function Set-Open($panel, $open, [switch]$Refit) {
     $box.Tag = $open
     $w = 0; $h = 0
     if ($open) {
+        $panel.UpdateLayout()   # or a list whose rows just changed still gives its old size below
         if ($panel -eq $details) {
             $details.MaxHeight = Get-ListRoom
             if ($changed) { $details.ScrollToTop() }
@@ -1586,10 +1637,10 @@ $script:info   = @{}    # session id -> @{ State; TurnStart; Unseen }, remembere
 $script:alerts = @()    # sessions that just finished or started waiting, shown for a few seconds
 $script:active = 0      # sessions in progress or waiting
 $script:unseen = 0      # sessions that finished and have not been looked at
-$script:lastActivity = Get-Date
+$script:lastActivity = [datetime]::UtcNow
 function Update-Bar {
     $all = @(Get-Sessions)
-    $now = Get-Date
+    $now = [datetime]::UtcNow
 
     $present = @{}
     foreach ($s in $all) {
@@ -1627,7 +1678,7 @@ function Update-Bar {
     else {
         $latest = ($all | Measure-Object Since -Maximum).Maximum
         if ($latest) {
-            $changed = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$latest).LocalDateTime
+            $changed = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$latest).UtcDateTime
             if ($changed -gt $script:lastActivity) { $script:lastActivity = $changed }
         }
     }
@@ -1643,7 +1694,7 @@ function Update-Bar {
     # Alert rows are left in place while the panel closes, so it can animate shut.
     if ($script:alerts) {
         $alertsPanel.Children.Clear()
-        foreach ($a in $script:alerts) { [void]$alertsPanel.Children.Add((New-Row $a.Session (Get-AlertStatus $a.Session))) }
+        foreach ($a in $script:alerts | Select-Object -Last $maxAlerts) { [void]$alertsPanel.Children.Add((New-Row $a.Session (Get-AlertStatus $a.Session))) }
     }
 
     $summary.Children.Clear()
@@ -2041,7 +2092,7 @@ function Update-Look {
 
     # BOTBAR_TUCK_SECONDS shortens the wait, for testing.
     $limit = if ($env:BOTBAR_TUCK_SECONDS) { [double]$env:BOTBAR_TUCK_SECONDS } else { 60 * $settings.HideAfterMinutes }
-    Set-Tucked ($resting -and -not $script:near -and $limit -gt 0 -and ((Get-Date) - $script:lastActivity).TotalSeconds -ge $limit)
+    Set-Tucked ($resting -and -not $script:near -and $limit -gt 0 -and ([datetime]::UtcNow - $script:lastActivity).TotalSeconds -ge $limit)
 }
 
 # --- Dragging ---
@@ -2310,7 +2361,7 @@ function Get-ReportLog {
     $lines += '', '--- error log ---'
     $head = ($lines -join "`n") + "`n"
     $errors = ''
-    if (Test-Path $errorLogPath) {
+    if (Test-Path -LiteralPath $errorLogPath) {
         try { $errors = [IO.File]::ReadAllText($errorLogPath) } catch { $errors = '(the error log could not be read)' }
     }
     # Names are hidden before trimming, so a cut can't leave half a path unrecognised
@@ -2945,7 +2996,7 @@ function Build-Menu {
                 else {
                     Install-CodexHooks
                     [void][Windows.MessageBox]::Show(
-                        "BotBar added its hooks to $codexHooksFile.`n`nCodex asks you to trust new hooks before they run: open Codex and run /hooks (or Settings > Hooks in the app) and trust the BotBar ones. Sessions then show up once you send a prompt.",
+                        "BotBar added its hooks to $codexHooksFile.`n`n$codexTrust",
                         'BotBar', 'OK', 'Information')
                 }
             } catch {
@@ -2966,7 +3017,7 @@ function Build-Menu {
             # The portable copy starts through its exe, so it still knows it's portable after a restart.
             if ($portable) { $link.TargetPath = $portableExe }
             else {
-                $link.TargetPath = 'wscript.exe'
+                $link.TargetPath = "$env:windir\System32\wscript.exe"
                 $link.Arguments = '"{0}"' -f (Join-Path $PSScriptRoot 'BotBar.vbs')
             }
             $link.Save()
@@ -3022,7 +3073,13 @@ $hover.Add_Tick({
     Set-Open $details $open
     Update-Look
 })
-$window.Add_ContentRendered({ Set-Position; Initialize-Dragging; $hover.Start() })
+$window.Add_ContentRendered({
+    Set-Position; Initialize-Dragging; $hover.Start()
+    if ($script:hooksReplaced) {
+        $script:hooksReplaced = $false
+        Show-Message "BotBar replaced its Codex hooks with safer ones, so Codex sessions stop showing until you trust them again.`n`n$codexTrust"
+    }
+})
 
 # Tool window: stays out of Alt-Tab.
 $window.Add_SourceInitialized({

@@ -65,6 +65,7 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile
 Type: files; Name: "{userstartup}\BotBar.lnk"
 ; Settings and the error log live next to the script
 Type: files; Name: "{app}\BotBar.settings.json"
+Type: files; Name: "{app}\BotBar.settings.json.tmp"
 Type: files; Name: "{app}\BotBar.log"
 
 [Code]
@@ -88,11 +89,15 @@ end;
 procedure CloseBotBar();
 var
   Code: Integer;
+  Script: String;
 begin
+  Script := ExpandConstant('{app}') + '\BotBar.ps1';
+  // Quoted for PowerShell: a user name, and so the folder, can have an apostrophe in it
+  StringChangeEx(Script, '''', '''''', True);
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -ExecutionPolicy Bypass -Command "$s = ''' + ExpandConstant('{app}') + '\BotBar.ps1''; ' +
+    '-NoProfile -ExecutionPolicy Bypass -Command "$s = ''' + Script + '''; ' +
     'Get-CimInstance Win32_Process -Filter \"Name=''powershell.exe''\" | ' +
-    'Where-Object { $_.CommandLine -like (''*'' + $s + ''*'') } | ' +
+    'Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.IndexOf($s, [StringComparison]::OrdinalIgnoreCase) -ge 0 } | ' +
     'ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"',
     '', SW_HIDE, ewWaitUntilTerminated, Code);
   Sleep(800);

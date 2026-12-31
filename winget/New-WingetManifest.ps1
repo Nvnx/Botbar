@@ -72,8 +72,8 @@ PublisherUrl: https://github.com/Nvnx
 PublisherSupportUrl: https://github.com/Nvnx/Botbar/issues
 PackageName: BotBar
 PackageUrl: https://github.com/Nvnx/Botbar
-# The repository has no license file, so no rights are granted beyond using it. Change this if you add one.
-License: Proprietary
+License: PolyForm-Noncommercial-1.0.0
+LicenseUrl: https://github.com/Nvnx/Botbar/blob/v$Version/LICENSE.md
 ShortDescription: A small notch at the top of the screen that shows what every Claude Code session is doing.
 Description: |-
   BotBar puts every Claude Code session, from the Claude desktop app, the CLI and WSL, in one notch at the
