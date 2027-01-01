@@ -28,7 +28,7 @@ Describe 'Right-click menu' {
         # The menu with the settings a new copy starts with, except for the ones given
         function New-Menu([hashtable]$with = @{}) {
             $start = @{
-                Locked = $false; Snap = $false; Edge = 'Top'; Taskbar = $false; TuckCorner = $true; Position = 'Center'; Offset = 0.5
+                Locked = $false; Snap = $false; Edge = 'Top'; Taskbar = $false; BarLook = 'Corner'; Position = 'Center'; Offset = 0.5
                 ShowDone = $true; Sound = $true; Volume = 50; FadeIdle = $true; HideFullscreen = $true; TwoLine = $true
                 ClickOpen = $false; AlertOpen = $true; HideAfterMinutes = 5; UpdateMode = 'Notify'; Claude = $true; Wsl = $true
             }
@@ -146,14 +146,17 @@ Describe 'Right-click menu' {
         Assert-True (-not (Get-Row 'Layout > Snap to sides and corners').IsEnabled) 'snapping to be greyed out'
     }
 
-    It 'offers tucking into the corner only while the notch is in the taskbar' {
+    It 'offers the shapes for the taskbar only while the notch is in it' {
         New-Menu
-        Assert-True (-not (Get-Row 'Layout > Tuck into the corner').IsEnabled) 'tucking to be greyed out'
+        Assert-True (-not (Get-Row 'Layout > Taskbar shape').IsEnabled) 'the shapes to be greyed out'
         New-Menu @{ Taskbar = $true }
-        $row = Get-Row 'Layout > Tuck into the corner'
-        Assert-True ($row.IsEnabled -and $row.IsChecked) 'tucking to be available and on'
-        Invoke-Row $row
-        Assert-Equal 'False 1 1' "$($settings.TuckCorner) $($calls.Save) $($calls.Move)" 'the setting, saves and moves'
+        $drop = Get-Row 'Layout > Taskbar shape'
+        Assert-True $drop.IsEnabled 'the shapes to be available'
+        Assert-Equal 'Tucked in the corner, Along the bottom, Floating pill' (Get-Names $drop) 'the shapes'
+        Assert-Equal 'Tucked in the corner' (Get-Ticked $drop) 'the shape ticked'
+        Invoke-Row (Get-Row 'Layout > Taskbar shape > Along the bottom')
+        Assert-Equal 'Line 1 1' "$($settings.BarLook) $($calls.Save) $($calls.Move)" 'the setting, saves and moves'
+        Assert-Equal 'Along the bottom' (Get-Ticked $drop) 'the shape ticked after that'
     }
 
     It 'has a volume slider that works only while sounds are on' {

@@ -42,7 +42,7 @@ When a session finishes or needs you, the notch drops down and plays a short chi
 
 ![The notch bent round the top left corner of the screen](screenshots/closeup-corner.png)
 
-Turn on **Layout > Keep in the taskbar** to have it as a small pill at the left end of the taskbar instead, with the list opening upwards. It comes out of the corner of the screen; turn off **Layout > Tuck into the corner** to have it float beside it. Dragging then moves it to the taskbar of another monitor. It suits a taskbar with centred icons and no widgets button, which leaves that end free.
+Turn on **Layout > Keep in the taskbar** to have it as a small pill at the left end of the taskbar instead, with the list opening upwards. **Layout > Taskbar shape** sets how it looks there: tucked in the corner with the dots close together, along the bottom in a row, or as a floating pill. Dragging then moves it to the taskbar of another monitor. It suits a taskbar with centred icons and no widgets button, which leaves that end free.
 
 ![The notch in the taskbar, closed and with its list open](screenshots/closeup-taskbar.png)
 

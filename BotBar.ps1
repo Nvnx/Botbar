@@ -154,6 +154,61 @@ namespace BotBar {
         // In the taskbar: a plain row, which the lists open above from the same corner.
         bool flat;
         public bool Flat { get { return flat; } set { flat = value; InvalidateMeasure(); } }
+        // In the taskbar: a pile right in the corner instead of a row.
+        bool heap;
+        public bool Heap { get { return heap; } set { if (heap != value) { heap = value; InvalidateMeasure(); } } }
+        public double Round { get; private set; }    // the radius of the shape around the pile
+        // Where the middles of 1 to 8 dots go, across and up from the corner. They fill a quarter circle, from
+        // the top down and from left to right, as close together as they can be and still be told apart.
+        static readonly double[][] places = {
+            new double[] { 9, 9 },
+            new double[] { 9, 17.5,  17.5, 9 },
+            new double[] { 9, 20.5,  9, 9,  20.5, 9 },
+            new double[] { 9, 24.5,  19, 19,  9, 9,  24.5, 9 },
+            new double[] { 11, 28.5,  20.5, 20.5,  9, 17,  28.5, 11,  17, 9 },
+            new double[] { 14.5, 31,  21.5, 21.5,  9, 20.5,  31, 14.5,  9, 9,  20.5, 9 },
+            new double[] { 9, 32.5,  20, 28,  9, 20.5,  28, 20,  9, 9,  20.5, 9,  32.5, 9 },
+            new double[] { 9, 32,  20.5, 31.3,  9, 20.5,  20.2, 20.2,  31.3, 20.5,  9, 9,  20.5, 9,  32, 9 }
+        };
+        // Null for the counts, which are wider than a dot: those go on top of each other.
+        double[] Places {
+            get {
+                int n = InternalChildren.Count;
+                if (n == 0 || n > places.Length) return null;
+                foreach (UIElement c in InternalChildren) if (c is Panel) return null;
+                return places[n - 1];
+            }
+        }
+        const double Line = 14;   // the height of one count
+
+        Size MeasureHeap() {
+            foreach (UIElement c in InternalChildren) c.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            double[] at = Places;
+            Size s;
+            if (at != null) {
+                double far = 0;
+                for (int i = 0; i < at.Length; i += 2) far = Math.Max(far, Math.Sqrt(at[i] * at[i] + at[i + 1] * at[i + 1]));
+                Round = Math.Ceiling(far + 8.5);
+                s = new Size(Round, Round);
+            } else {
+                double wide = 0;
+                foreach (UIElement c in InternalChildren) wide = Math.Max(wide, c.DesiredSize.Width);
+                s = new Size(wide + 6, InternalChildren.Count * Line + 6);
+                Round = Math.Min(18, s.Height);
+            }
+            Column = 0; Row = s.Height;
+            return s;
+        }
+
+        Size ArrangeHeap(Size size) {
+            double[] at = Places;
+            for (int i = 0; i < InternalChildren.Count; i++) {
+                UIElement c = InternalChildren[i]; Size d = c.DesiredSize;
+                if (at != null) c.Arrange(new Rect(at[2 * i] - d.Width / 2, size.Height - at[2 * i + 1] - d.Height / 2, d.Width, d.Height));
+                else c.Arrange(new Rect(0, 3 + (i + 0.5) * Line - d.Height / 2, d.Width, d.Height));
+            }
+            return size;
+        }
         public double Column { get; private set; }   // how wide the part down the side is
         public double Row { get; private set; }      // how high the part along the top or bottom is
 
@@ -176,6 +231,7 @@ namespace BotBar {
 
         protected override Size MeasureOverride(Size room) {
             if (corner == "") return base.MeasureOverride(room);
+            if (flat && heap) return MeasureHeap();
             if (flat) { Size s = base.MeasureOverride(room); Column = 0; Row = s.Height; return s; }
             foreach (UIElement c in InternalChildren) c.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             double along = 0, down = 0;
@@ -187,6 +243,7 @@ namespace BotBar {
         }
 
         protected override Size ArrangeOverride(Size size) {
+            if (flat && heap) return ArrangeHeap(size);
             if (corner == "" || flat) return base.ArrangeOverride(size);
             double x = Column - Pull, y = Row - Pull;
             if (Middle != null) Put(Middle, 0, 0, Column, Row, size);
@@ -221,13 +278,15 @@ namespace BotBar {
 
         protected override Size ArrangeOverride(Size size) {
             var skin = Parent as Skin;
-            if (corner == "") { if (skin != null) skin.Cut(0, 0); return base.ArrangeOverride(size); }
+            if (corner == "") { if (skin != null) { skin.Cut(0, 0); skin.Round(0); } return base.ArrangeOverride(size); }
             bool right = corner.EndsWith("Right"), low = corner.StartsWith("Bottom");
             var bend = (Bend)InternalChildren[0]; var lists = InternalChildren[1];
             Size b = bend.DesiredSize, l = lists.DesiredSize;
             bend.Arrange(new Rect(right ? size.Width - b.Width : 0, low ? size.Height - b.Height : 0, b.Width, b.Height));
             double x = (1 - Over) * bend.Column, y = (1 - Over) * bend.Beside;
             lists.Arrange(new Rect(right ? 0 : x, low ? 0 : y, Math.Max(0, size.Width - x), Math.Max(0, size.Height - y)));
+            // The quarter circle round a pile of dots is too round for a list: it changes as one opens.
+            if (skin != null) skin.Round(bend.Flat && bend.Heap ? bend.Round + (24 - bend.Round) * Math.Min(1, l.Height / 40) : 0);
             if (skin != null && !bend.Bent) skin.Cut(0, 0);
             else if (skin != null) {
                 // Both halves thicken with the lists until they fill the inside of the bend.
@@ -251,6 +310,14 @@ namespace BotBar {
             CutX = x; CutY = y; InvalidateVisual();
         }
 
+        // The radius of the corner facing the middle of the screen, where it isn't the one from CornerRadius. 0 when it is.
+        double round;
+        public double Rounded { get { return round; } }
+        public void Round(double radius) {
+            if (Math.Abs(radius - round) < 0.01) return;
+            round = radius; InvalidateVisual();
+        }
+
         // Space on the inside of the bend, given the space at the edge of the screen: 3 for 5, and 1 for 2 when dimmed.
         // Small, so that the dip in the bend is deep.
         public static double Inner(double outer) { return Math.Round((2 * outer - 1) / 3); }
@@ -263,6 +330,12 @@ namespace BotBar {
         }
 
         protected override void OnRender(DrawingContext dc) {
+            if (round > 0 && ActualWidth > 0 && ActualHeight > 0) {   // in the bottom left corner only
+                double reach = Math.Min(round, Math.Min(ActualWidth, ActualHeight));
+                var box = new RectangleGeometry(new Rect(-reach, 0, ActualWidth + reach, ActualHeight + reach), reach, reach);
+                dc.DrawGeometry(Background, null, new CombinedGeometry(GeometryCombineMode.Intersect, box, new RectangleGeometry(new Rect(0, 0, ActualWidth, ActualHeight))));
+                return;
+            }
             if (corner == "" || CutX <= 0 || CutY <= 0) { base.OnRender(dc); return; }
             bool right = corner.EndsWith("Right"), low = corner.StartsWith("Bottom");
             double line = BorderBrush == null ? 0 : BorderThickness.Left;
@@ -576,7 +649,7 @@ $settings = @{
     Snap = $false           # dragging can also put the notch on a side or in a corner
     Edge = 'Top'            # where it is: Top, Left, Right, TopLeft, TopRight, BottomLeft or BottomRight
     Taskbar = $false        # keep it in the taskbar instead, at the left end; Edge is where it goes back to
-    TuckCorner = $true      # in the taskbar: come out of the corner of the screen instead of floating beside it
+    BarLook = 'Corner'      # in the taskbar: Corner (the dots piled up in it), Line (a row coming out of it) or Pill (a row floating beside it)
     ShowDone = $true; Sound = $true; Volume = 50; FadeIdle = $true; HideFullscreen = $true; TwoLine = $true
     ClickOpen = $false      # open the list with a click on the notch instead of by hovering
     AlertOpen = $true       # drop down to show a session that finished or needs you
@@ -1735,8 +1808,7 @@ function Update-Bar {
 
 # --- Placement ---
 # The edge of the screen the notch is on. While dragging it can differ from the saved one.
-# BottomBarLeft is the left end of the taskbar, where the notch is a small pill, coming out of
-# the corner or with some space around it (TuckCorner).
+# BottomBarLeft is the left end of the taskbar, where the notch is small and BarLook is its shape.
 $script:edge = 'Top'
 
 function Get-Screen {
@@ -1756,16 +1828,20 @@ function Get-Corner($edge) { if ($edge -match '^(Top|Bottom)(Left|Right)$') { $e
 # The space past the dots at the ends of the notch: snug around a few, a little more with every dot
 # after that. Round a corner even a few need enough length for the dip between the halves.
 function Get-End {
-    if ($script:edge -eq 'BottomBarLeft') { return 4 }   # as much as above and below
+    if ($script:edge -eq 'BottomBarLeft') { return $(if ($summary.Heap) { 0 } else { 4 }) }   # as much as above and below
     $least = if (-not $summary.Corner -or -not $summary.Bent) { 7 } else { @{ 2 = 14; 3 = 15 }[$summary.Children.Count] }
     if (-not $least) { $least = 12 }
     [math]::Max($least, [math]::Min(13, $summary.Children.Count + 5))
 }
 
+# The space past the last dot in the taskbar. Out of the corner the curve cuts into it, so it takes
+# more there to look as wide as the space before the first dot. A pile has its own space around it.
+function Get-BarEnd { if ($summary.Heap) { 0 } elseif ($settings.BarLook -eq 'Pill') { 4 } else { 10 } }
+
 # The space between the dots and the edge of the screen. Round a corner a few dots sit closer to it,
 # which makes the halves thinner and the dip between them deeper.
 function Get-Outer {
-    if ($script:edge -eq 'BottomBarLeft') { return 4 }
+    if ($script:edge -eq 'BottomBarLeft') { return $(if ($summary.Heap) { 0 } else { 4 }) }
     $dots = $summary.Children.Count
     if ($summary.Corner -and $summary.Bent -and $summary.Children[0] -is [Windows.Shapes.Ellipse]) { [math]::Max(2, [math]::Min(5, $dots - 1)) } else { 5 }
 }
@@ -1773,7 +1849,10 @@ function Get-Outer {
 # Space between the notch's border and its dots. On the sides it is the top layout turned a quarter,
 # and in a corner the ends of the notch are to the right (or left) and below (or above).
 function Get-PillPadding($edge, $faded) {
-    if ($edge -eq 'BottomBarLeft') { return New-Object Windows.Thickness 4 }   # small enough already when idle
+    if ($edge -eq 'BottomBarLeft') {   # small enough already when idle
+        $around = Get-Outer
+        return New-Object Windows.Thickness $around, $around, (Get-BarEnd), $around
+    }
     $along, $outer, $inner = if ($faded) { ((Get-End) - 4), 2, 3 } else { (Get-End), (Get-Outer), 7 }
     switch ($edge) {
         'Left'        { New-Object Windows.Thickness $outer, $along, $inner, $along }
@@ -1797,7 +1876,11 @@ function Get-PillRadius($edge) {
         'BottomLeft'  { New-Object Windows.CornerRadius 0, $end, 0, 0 }
         'BottomRight' { New-Object Windows.CornerRadius $end, 0, 0, 0 }
         # In the corner as round as it is high: a circle coming out of it
-        'BottomBarLeft' { if ($settings.TuckCorner) { New-Object Windows.CornerRadius 0, 24, 0, 0 } else { New-Object Windows.CornerRadius 12 } }
+        'BottomBarLeft' {
+            if ($summary.Heap) { New-Object Windows.CornerRadius 0, $summary.Round, 0, 0 }
+            elseif ($settings.BarLook -eq 'Pill') { New-Object Windows.CornerRadius 12 }
+            else { New-Object Windows.CornerRadius 0, 24, 0, 0 }
+        }
         default       { New-Object Windows.CornerRadius 0, 0, $end, $end }
     }
 }
@@ -1809,6 +1892,7 @@ function Get-ChipMargin { if (Get-Corner $script:edge) { '4,1,4,1' } elseif ($sc
 # bottom. In the taskbar they are a plain row, and the lists open upwards from it.
 function Set-Edge($edge) {
     if ($edge -notin 'Left', 'Right', 'TopLeft', 'TopRight', 'BottomLeft', 'BottomRight', 'BottomBarLeft') { $edge = 'Top' }
+    $summary.Heap = $edge -eq 'BottomBarLeft' -and $settings.BarLook -notin 'Line', 'Pill'
     if ($edge -eq $script:edge) { return }
     $script:edge = $edge
     $side = $edge -in 'Left', 'Right'
@@ -1846,7 +1930,7 @@ function Update-Padding {
         'TopRight'    { "-$end,0,0,-$end" }
         'BottomLeft'  { "0,-$end,-$end,0" }
         'BottomRight' { "-$end,-$end,0,0" }
-        'BottomBarLeft' { "0,-$end,-$end,0" }
+        'BottomBarLeft' { "0,-$end,-$(Get-BarEnd),0" }
         'Top'         { "-$end,0,-$end,0" }
         default       { "0,-$end,0,-$end" }
     }
@@ -1915,7 +1999,7 @@ function Get-DragMount($cursor, $centre, $bounds, $area, $scale, $snap, $current
 # takes up no room: then it sits just as far from the bottom.
 function Get-MountCentre($edge, $offset, $size, $bounds, $area, $scale) {
     $w = $size.Width * $scale; $h = $size.Height * $scale
-    if ($edge -eq 'BottomBarLeft' -and -not $settings.TuckCorner) {
+    if ($edge -eq 'BottomBarLeft' -and $settings.BarLook -eq 'Pill') {
         $bottom = $bounds.Y + $bounds.Height
         $bar = $bottom - $area.Y - $area.Height
         if ($bar -lt $h) { $bar = $h + 8 * $scale }
@@ -1951,7 +2035,7 @@ function Set-Position([switch]$Landing) {
     $script:placedOn = "$($screen.DeviceName) $($screen.Bounds) $($screen.WorkingArea)"
     $b = $screen.Bounds; $area = $screen.WorkingArea
     Set-Edge $(if ($settings.Taskbar) { 'BottomBarLeft' } elseif ($settings.Snap) { $settings.Edge } else { 'Top' })
-    Update-Padding   # tucked into the corner or not is the same edge with another shape
+    Update-Padding   # the looks in the taskbar are the same edge with another shape
     $size = Get-PillSize
     $offset = if ($settings.Position -eq 'Custom') { $settings.Offset } else { 0.5 }
     $spot = Get-MountCentre $script:edge $offset $size $b $area $scale
@@ -1968,8 +2052,7 @@ function Set-Position([switch]$Landing) {
         $gapY = ($b.Y + $b.Height - $spot.Y) / $scale - $size.Height / 2
         $height = [math]::Min($height, $b.Height / $scale - $gapY)
     }
-    $above = ($b.Y + $b.Height - $area.Y - $area.Height) / $scale - $size.Height - $gapY
-    $script:gap = @{ X = $gapX; Y = $gapY; Above = [math]::Max(0.0, $above) }
+    $script:gap = @{ X = $gapX; Y = $gapY; Bar = ($b.Y + $b.Height - $area.Y - $area.Height) / $scale }
     $h = Get-Anchor ($spot.X / $scale) $size.Width $windowWidth ($b.X / $scale + $gapX) ($b.Width / $scale - $gapX)
     $v = Get-Anchor ($spot.Y / $scale) $size.Height $height ($tall.Y / $scale) ($tall.Height / $scale - $gapY)
     $window.Height = $height
@@ -1984,7 +2067,7 @@ function Set-Position([switch]$Landing) {
 # Called every second: puts the notch back in place when its screen is plugged in, unplugged, moved
 # or changes resolution.
 $script:placedOn = $null
-$script:gap = @{ X = 0; Y = 0; Above = 0 }   # between the notch and the edges of the screen, and the top of the taskbar
+$script:gap = @{ X = 0; Y = 0; Bar = 0 }   # between the notch and the edges of the screen, and the height of the taskbar
 function Update-Screen {
     $screen = Get-Screen
     if ($screen -and "$($screen.DeviceName) $($screen.Bounds) $($screen.WorkingArea)" -ne $script:placedOn) { Set-Position }
@@ -2162,7 +2245,8 @@ function Start-Drag([switch]$Held) {
     }
     $script:dragging = $true
     Set-Face $size
-    $script:carrier.Motion.Lift($x, $y, $slot.ActualWidth, $slot.ActualHeight, $pill.CornerRadius, $pill.Corner, (New-Object Windows.Point $pill.CutX, $pill.CutY), 1, $scale)
+    $radius = if ($pill.Rounded) { New-Object Windows.CornerRadius 0, $pill.Rounded, 0, 0 } else { $pill.CornerRadius }
+    $script:carrier.Motion.Lift($x, $y, $slot.ActualWidth, $slot.ActualHeight, $radius, $pill.Corner, (New-Object Windows.Point $pill.CutX, $pill.CutY), 1, $scale)
     if ($Held) { $script:carrier.Motion.Hold() }
     $true
 }
@@ -2874,6 +2958,7 @@ function Add-Drop($parent, $header, $key, $choices) {
             $list.IsSubmenuOpen = $false
             $settings[$list.Tag] = $this.Tag
             Save-Settings
+            if ($list.Tag -eq 'BarLook') { Move-Notch }
         }
         $item.Tag = $c.Key
         $item.StaysOpenOnClick = $true
@@ -2950,12 +3035,8 @@ function Build-Menu {
         Save-Settings
         Move-Notch   # unticked, back to where it was
     })
-    $inCorner = Add-MenuItem $layout 'Tuck into the corner' -kind Switch -checked $settings.TuckCorner -action {
-        $settings.TuckCorner = -not $settings.TuckCorner
-        Save-Settings
-        Move-Notch
-    }
-    $inCorner.IsEnabled = [bool]$settings.Taskbar   # only for there
+    Add-Drop $layout 'Taskbar shape' 'BarLook' ([ordered]@{ Corner = 'Tucked in the corner'; Line = 'Along the bottom'; Pill = 'Floating pill' })
+    $layout.Items[$layout.Items.Count - 1].IsEnabled = [bool]$settings.Taskbar
     Add-Toggle $layout 'Lock position' 'Locked'
     Add-MenuLine $layout
     [void](Add-MenuItem $layout 'Session list' -kind Label)
@@ -3057,7 +3138,7 @@ $hover.Add_Tick({
     # the edge of the screen it is on, where the next one may be.
     $slack = 12
     # Closed in the taskbar, only the taskbar itself counts and not what is just above it.
-    $above = if ($script:edge -eq 'BottomBarLeft' -and -not $detailsBox.Tag) { [math]::Min([double]$slack, $script:gap.Above) } else { $slack }
+    $above = if ($script:edge -eq 'BottomBarLeft' -and -not $detailsBox.Tag) { [math]::Max(0.0, [math]::Min([double]$slack, $script:gap.Bar - $script:gap.Y - $slot.ActualHeight)) } else { $slack }
     $over = -not $script:hidden -and -not $pill.InCut($p, $slack) -and
             $p.X -ge $(if ($script:edge -like '*Left') { -$script:gap.X } else { -$slack }) -and
             $p.Y -ge $(if ($script:edge -like 'Top*') { 0 } else { -$above }) -and

@@ -95,7 +95,7 @@ Describe 'Keeping it in the taskbar' {
         Add-Type -AssemblyName PresentationFramework
         $bounds = [pscustomobject]@{ X = 2560; Y = -100; Width = 1920; Height = 1080 }
         function Get-Middle([int]$taskbar, $scale, $tuck) {
-            $settings = @{ TuckCorner = $tuck }
+            $settings = @{ BarLook = $(if ($tuck) { 'Corner' } else { 'Pill' }) }
             $area = [pscustomobject]@{ X = 2560; Y = -100; Width = 1920; Height = 1080 - $taskbar }
             Get-MountCentre 'BottomBarLeft' 0.5 ([pscustomobject]@{ Width = 88; Height = 24 }) $bounds $area $scale
         }
@@ -223,6 +223,29 @@ Describe 'Listing windows' {
         Assert-Equal '80,16' "$($bend.DesiredSize)" 'the size of 5 dots'
         Assert-True (-not $bend.Bent) 'no bend'
         Assert-Equal 16 $bend.Beside 'the lists to open above the dots'
+    }
+
+    It 'piles the dots up in the corner of the taskbar' {
+        Add-Type -AssemblyName PresentationFramework
+        $last = 0
+        foreach ($count in 1..8) {
+            $bend = New-Object BotBar.Bend
+            $bend.Corner = 'BottomLeft'; $bend.Flat = $true; $bend.Heap = $true
+            for ($i = 0; $i -lt $count; $i++) { $d = New-Object Windows.Controls.Border; $d.Width = 16; $d.Height = 16; [void]$bend.Children.Add($d) }
+            $bend.Measure((New-Object Windows.Size 500, 500))
+            $size = $bend.DesiredSize.Width
+            Assert-Equal "$size,$size" "$($bend.DesiredSize)" "as high as wide with $count dots"
+            Assert-True ($size -gt 0 -and $size -ge $last -and $size -le 48) "$count dots to fit in the taskbar, not $size"
+            $last = $size
+            $bend.Arrange((New-Object Windows.Rect $bend.DesiredSize))
+            # The middle of each dot, across and up from the corner
+            $at = @(foreach ($d in $bend.Children) { $p = $d.TransformToAncestor($bend).Transform((New-Object Windows.Point 8, 8)); New-Object Windows.Point $p.X, ($size - $p.Y) })
+            for ($i = 0; $i -lt $count; $i++) {
+                Assert-True ($at[$i].X -ge 8 -and $at[$i].Y -ge 8) "dot $i of $count clear of the edges of the screen"
+                Assert-True ([math]::Sqrt($at[$i].X * $at[$i].X + $at[$i].Y * $at[$i].Y) + 4 -le $bend.Round - 3) "dot $i of $count inside the curve"
+                for ($j = 0; $j -lt $i; $j++) { Assert-True (($at[$i] - $at[$j]).Length -ge 11) "dots $j and $i of $count apart" }
+            }
+        }
     }
 
     It 'compiles and reads the windows of this PC' {
